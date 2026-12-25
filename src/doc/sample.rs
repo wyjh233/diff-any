@@ -1,27 +1,41 @@
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use anyhow::{Context as _, Result};
 use pdf_oxide::writer::{DocumentBuilder, EmbeddedFont, PageSize};
 
 use super::pdf::find_system_cjk_fonts;
 
+static SAMPLE_GEN_LOCK: Mutex<()> = Mutex::new(());
+
 /// 生成一对内置示例 PDF（旧版草案 vs 修订定稿），仅供自动化单元测试使用。
+/// 使用进程内互斥锁与原子重命名，彻底避免并行测试同时覆写同一路径引发的半截文件读取竞态。
 pub fn generate_sample_pdfs() -> Result<(PathBuf, PathBuf)> {
+    let _guard = SAMPLE_GEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join("diff-any-samples");
     std::fs::create_dir_all(&dir).context("无法创建示例 PDF 目录")?;
 
     let left_path = dir.join("项目技术服务协议_V1草案.pdf");
     let right_path = dir.join("项目技术服务协议_V2修订版.pdf");
+    if left_path.exists() && right_path.exists() {
+        return Ok((left_path, right_path));
+    }
 
     let cjk_font_bytes = load_complete_cjk_ttf_bytes();
 
     let left_bytes = build_sample_document(true, cjk_font_bytes.as_deref())?;
     let right_bytes = build_sample_document(false, cjk_font_bytes.as_deref())?;
 
-    std::fs::write(&left_path, left_bytes)
-        .with_context(|| format!("写入示例文件失败: {}", left_path.display()))?;
-    std::fs::write(&right_path, right_bytes)
-        .with_context(|| format!("写入示例文件失败: {}", right_path.display()))?;
+    let tmp_left = dir.join(format!(".v1_{}.tmp", std::process::id()));
+    let tmp_right = dir.join(format!(".v2_{}.tmp", std::process::id()));
+    std::fs::write(&tmp_left, left_bytes)
+        .with_context(|| format!("写入示例文件失败: {}", tmp_left.display()))?;
+    std::fs::write(&tmp_right, right_bytes)
+        .with_context(|| format!("写入示例文件失败: {}", tmp_right.display()))?;
+    std::fs::rename(&tmp_left, &left_path)
+        .with_context(|| format!("原子重命名示例文件失败: {}", left_path.display()))?;
+    std::fs::rename(&tmp_right, &right_path)
+        .with_context(|| format!("原子重命名示例文件失败: {}", right_path.display()))?;
 
     Ok((left_path, right_path))
 }

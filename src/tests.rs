@@ -851,6 +851,7 @@ fn pdf_precision_stress_edge_cases_color_ranges_rotation_dense_vectors_and_stric
                 ("ColorOnlyCheck", 72.0, 720.0, 12.0, (0.0, 0.0, 0.0)),
                 ("SubMillimeterLine", 72.0, 680.0, 12.0, (0.0, 0.0, 0.0)),
                 ("Amount USD 10000.00", 72.0, 640.0, 12.0, (0.0, 0.0, 0.0)),
+                ("Vendor shall not unilaterally terminate", 72.0, 600.0, 12.0, (0.0, 0.0, 0.0)),
             ],
             vec![
                 (&img_a, 16, 16, 80.0, 480.0, 60.0, 60.0),
@@ -869,6 +870,7 @@ fn pdf_precision_stress_edge_cases_color_ranges_rotation_dense_vectors_and_stric
                 ("ColorOnlyCheck", 72.0, 720.0, 12.0, (0.85, 0.08, 0.08)), // 仅改红色
                 ("SubMillimeterLine", 72.6, 680.0, 12.0, (0.0, 0.0, 0.0)), // 仅 +0.6pt (0.21mm)
                 ("Amount USD 12500.00", 72.0, 640.0, 12.0, (0.0, 0.0, 0.0)), // 内容金额修改
+                ("Vendor may unilaterally terminate", 72.0, 600.0, 12.0, (0.0, 0.0, 0.0)), // 同行改短词，后半句自然左缩不应误报微移
             ],
             vec![
                 (&img_a, 16, 16, 80.0, 480.0, 60.0, 60.0), // 未动
@@ -894,6 +896,14 @@ fn pdf_precision_stress_edge_cases_color_ranges_rotation_dense_vectors_and_stric
     assert!(
         !rep_strict.changes.iter().any(|c| c.old_text.contains("LeftColFixed")),
         "同行左侧未动列绝不应被误标微移: {:#?}",
+        rep_strict.changes
+    );
+    assert!(
+        !rep_strict
+            .changes
+            .iter()
+            .any(|c| c.kind == ChangeKind::LayoutShift && c.old_text.contains("unilaterally")),
+        "同行前部改短词引发的后半行自然左缩绝不应误报为微移: {:#?}",
         rep_strict.changes
     );
     assert!(

@@ -1,6 +1,6 @@
 [package]
 name = "diff-any"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Cross-format document, spreadsheet, image, and offline OCR diffing desktop & CLI tool built with Rust + GPUI"
 license = "GPL-3.0-or-later"

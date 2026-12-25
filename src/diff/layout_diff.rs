@@ -438,6 +438,61 @@ fn collect_matched_text_shifts(
         });
     };
 
+    // 收集各页发生文本增/删/改的词元位置，用于过滤“同行前部改字长度变化”导致的后半行自然水平重排误报。
+    let mut mutated_rects_by_rp: HashMap<usize, Vec<NormRect>> = HashMap::new();
+    for op in raw_ops {
+        match *op {
+            DiffOp::Equal { .. } => {}
+            DiffOp::Insert {
+                new_index, new_len, ..
+            } => {
+                for tok in &right_tokens[new_index..(new_index + new_len)] {
+                    if tok.kind != TokenKind::Whitespace {
+                        if let DocAnchor::PageRect { page_index, rect } = tok.anchor {
+                            mutated_rects_by_rp.entry(page_index).or_default().push(rect);
+                        }
+                    }
+                }
+            }
+            DiffOp::Delete {
+                old_index, old_len, ..
+            } => {
+                for tok in &left_tokens[old_index..(old_index + old_len)] {
+                    if tok.kind != TokenKind::Whitespace {
+                        if let DocAnchor::PageRect { page_index, rect } = tok.anchor {
+                            if let Some(&rp) = pair_map.get(&page_index) {
+                                mutated_rects_by_rp.entry(rp).or_default().push(rect);
+                            }
+                        }
+                    }
+                }
+            }
+            DiffOp::Replace {
+                old_index,
+                old_len,
+                new_index,
+                new_len,
+            } => {
+                for tok in &right_tokens[new_index..(new_index + new_len)] {
+                    if tok.kind != TokenKind::Whitespace {
+                        if let DocAnchor::PageRect { page_index, rect } = tok.anchor {
+                            mutated_rects_by_rp.entry(page_index).or_default().push(rect);
+                        }
+                    }
+                }
+                for tok in &left_tokens[old_index..(old_index + old_len)] {
+                    if tok.kind != TokenKind::Whitespace {
+                        if let DocAnchor::PageRect { page_index, rect } = tok.anchor {
+                            if let Some(&rp) = pair_map.get(&page_index) {
+                                mutated_rects_by_rp.entry(rp).or_default().push(rect);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     for op in raw_ops {
         let DiffOp::Equal {
             old_index,
@@ -484,7 +539,7 @@ fn collect_matched_text_shifts(
                 None
             };
 
-            let dx_pt = rr.x * rpage.width_pt - lr.x * lpage.width_pt;
+            let raw_dx_pt = rr.x * rpage.width_pt - lr.x * lpage.width_pt;
             let dy_top_pt = rr.y * rpage.height_pt - lr.y * lpage.height_pt;
             let dy_bottom_pt = rr.bottom() * rpage.height_pt - lr.bottom() * lpage.height_pt;
             let dh_pt = (rr.h * rpage.height_pt - lr.h * lpage.height_pt).abs();
@@ -493,6 +548,21 @@ fn collect_matched_text_shifts(
                 dy_bottom_pt
             } else {
                 dy_top_pt
+            };
+
+            // 若同一视觉行在当前词元左侧发生了文本增删改，则后继词元的纯水平移动属于正常行内重排，
+            // 不应误报为排版微移（若存在垂直偏移或样式变更仍照常检出）。
+            let preceded_by_inline_edit = mutated_rects_by_rp.get(&rp).is_some_and(|rects| {
+                rects.iter().any(|m| {
+                    let max_h = m.h.max(rr.h).max(0.006);
+                    let same_row = (m.center_y() - rr.center_y()).abs() <= max_h * 0.65;
+                    same_row && m.x < rr.x + 0.001
+                })
+            });
+            let dx_pt = if preceded_by_inline_edit && dy_pt.abs() < tol_pt {
+                0.0
+            } else {
+                raw_dx_pt
             };
             let pos_shifted = dx_pt.abs() >= tol_pt || dy_pt.abs() >= tol_pt;
 
