@@ -11,7 +11,11 @@
 [![CI](https://github.com/wyjh233/diff-any/actions/workflows/ci.yml/badge.svg)](https://github.com/wyjh233/diff-any/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/wyjh233/diff-any?include_prereleases)](https://github.com/wyjh233/diff-any/releases)
 
-支持 **PDF（文字层 + 扫描件离线 PP-OCRv6）**、**图片**、**Word（`.docx` / `.doc`）**、**PowerPoint（`.pptx` / `.ppt`）**、**电子表格（`.xlsx` / `.xls` / `.ods` / `.csv`）**、**Markdown / HTML / 纯文本**，支持**任意跨格式互比**、**像素画面对比**、**文件夹递归批量比对**与 **Headless CLI / `git difftool`**。
+支持 **PDF（文字层 + 高精度排版/图形微移 + 扫描件离线 PP-OCRv6）**、**图片**、**Word（`.docx` / `.doc`）**、**PowerPoint（`.pptx` / `.ppt`）**、**电子表格（`.xlsx` / `.xls` / `.ods` / `.csv`）**、**Markdown / HTML / 纯文本**，支持**任意跨格式互比**、**216 DPI 高精像素对比**、**文件夹递归批量比对**与 **Headless CLI / `git difftool`**。
+
+<br/>
+
+![DiffAny 实机演示：PDF 高敏感校对、高精度排版/公章微移与 216 DPI 像素对比](./assets/demo.gif)
 
 </div>
 
@@ -19,11 +23,14 @@
 
 ## 界面预览
 
-### 双栏 PDF 精准校对与高敏感风险标注
-![双栏 PDF 智能对照](./assets/preview-pdf.png)
+### PDF 高精度排版与图形微移校对（原位虚线幽灵框 + pt/mm 精确位移）
+![PDF 高精度排版与公章微移校对](./assets/preview-precision.png)
 
-### 视觉像素级对比（红蓝叠图 / 差异热区框 / 滑动卷帘）
+### 216 DPI 严格像素对比（锁定绝对坐标 / 红蓝叠图 / 差异热区框 / 滑动卷帘）
 ![视觉像素级红蓝叠图](./assets/preview-pixel.png)
+
+### 双栏 PDF 智能校对与高敏感风险标注
+![双栏 PDF 智能对照](./assets/preview-pdf.png)
 
 ### 电子表格专业比对（主键列对齐 + 公式/计算值切换）
 ![电子表格主键列与公式比对](./assets/preview-table.png)
@@ -36,7 +43,7 @@
 ## 核心特性
 
 ### 全格式与跨格式互比
-- **PDF**：矢量文字层精准坐标提取；逐页自动识别扫描页/乱码页并切入本地 OCR，也可一键开启「强制 PP-OCRv6 识别」；支持加密 PDF 密码解锁、多栏 XY-Cut 阅读顺序重排与按需高清 LRU 渲染。
+- **PDF**：矢量文字层精准坐标提取；支持一键开启 **「高精排版」** 检测亚毫米级文字/图片/矢量微移与样式微变；逐页自动识别扫描页/乱码页并切入本地 OCR，也可一键开启「强制 PP-OCRv6 识别」；支持加密 PDF 密码解锁、多栏 XY-Cut 阅读顺序重排与按需高清 LRU 渲染。
 - **图片**：支持 `PNG / JPG / JPEG / WEBP / TIFF / BMP` 单图或多图合集 OCR 识别，并支持直接粘贴系统剪贴板截图（`Ctrl+Shift+1 / 2`）秒比。
 - **Office 文档**：纯 Rust 原生解析 `.docx`、传统二进制 `.doc`、`.pptx`、`.ppt`，无需安装 Office/LibreOffice；对 `.docx` 额外深度提取批注（Comments）、脚注/尾注及 Word 未接受的修订删除痕迹（`w:delText`）。
 - **电子表格**：支持 `.xlsx / .xls / .xlsm / .xlsb / .ods / .csv / .tsv`，提供专用工作表双栏差异视图，支持**点击列头设为自动主键列**对齐乱序行，以及**计算值 / 原始公式**一键切换比对。
@@ -49,10 +56,19 @@
 - **扫描件自适应纠偏**：动态 Batch REC 推理、0°/90°/180°/270° 页面方向自校准、±35° 整页倾斜自动拉直与旋转框双线性仿射裁剪。
 - **本地 SHA-256 磁盘缓存 & 应用内模型管理**：二次打开同一扫描件毫秒级命中缓存；内置模型管理器支持一键在线下载与热切换 `PP-OCRv6 Tiny / Small / Medium`（支持官方 Hugging Face 与 `hf-mirror.com` 镜像切换）。
 
+### PDF 高精度排版/图形微移与严格像素校对（双引擎）
+- **对象级精确坐标差分（亚毫米级，零光栅化解析）**：
+  - **文字微移与样式微变**：在已对齐的文字上精确比对浮点坐标，即使一字未改、仅位移 `0.3 pt`（≈ `0.11 mm`）或悄悄修改字号、字体、加粗/斜体与颜色，均可精准检出（采用基线底边校准，准确区分字号缩放与坐标位移）。
+  - **图片 / 公章 / 矢量图形微移**：基于 `hayro-interpret` 渲染管线拦截提取每张嵌入图片与矢量路径的精确包围盒和跨 PDF 稳定内容指纹，精准区分**图片微移**、**图片缩放**、**图片替换**、**图片增删**与**矢量微移**，支持高密度矢量空间聚簇。
+  - **原位虚线幽灵框 + 联动顺移防刷屏**：画布直接叠加对侧原位虚线幽灵框与 `Δx / Δy` 双单位（`pt` & `mm`）浮标；同页 ≥ 5 处元素共享相同平移向量（如页首删行导致全页顺移）时自动折叠为 1 条「联动平移」，避免误报刷屏。
+  - **四档可调容差**：工具栏一键开启，设置中可切换 `0.3pt (0.11mm)` / `0.8pt (0.28mm)` / `1.5pt (0.53mm)` / `3.0pt (1.06mm)` 阈值与样式检测开关。
+- **216 DPI 高精严格像素模式**：
+  - 支持在标准扫描件配准模式（±24 px 自动配准）与 **高精 216 DPI + 锁定绝对坐标** 严格模式之间一键切换；
+  - 结合 `4×4` 细粒度区域检出、**红蓝叠图**、**差异热区框**与**滑动卷帘对比**，连转曲文字、公章、签名、插图与 1~2 px 边缘偏移都能清晰捕捉。
+
 ### 面向真实校对场景的专业能力
 - **抗噪忽略规则**：可视化设置页眉/页脚忽略比例（0%–35%）、局部页码范围（如左 P1-10 对比右 P2-11）、自动忽略独立页码行、自定义正则表达式忽略、全半角归一化、繁简体等价忽略（`fast2s`）。
 - **段落移动识别 & 高敏感风险告警**：自动将整段挪动识别为蓝色「移动」块而非大段删增；自动对涉及**金额、日期、数字、否定词（不/不得/免/非/not 等）**的变更打上高敏感徽章并支持一键筛选。
-- **视觉像素级比对**：内置自动微平移配准（±24 px），提供**红蓝叠图**、**差异热区连通框**与**滑动卷帘对比**，一眼捕获公章、手写签名、LOGO、插图与排版微移。
 - **文件夹递归批量比对**：拖入或选择两个文件夹自动递归扫描全部受支持文档，按变更数与高敏感数排序，点击任一文件直达双栏校对。
 - **审阅工作流与交付级导出**：
   - 每条差异支持标记「已通过 / 需退回」、填写审阅备注并保存为 `.diffany` 工程会话文件，随时续接校对；
@@ -75,8 +91,11 @@ diff-any --help
 # 单文件/跨格式无头比对并导出单文件交互式 HTML 报告
 diff-any --cli old.docx scanned_new.pdf --format html --out report.html
 
+# 开启 PDF 高精度排版/图形微移校对（容差 0.5 pt ≈ 0.18 mm），用于印前与终稿排版回归检测
+diff-any --cli v1.pdf v2.pdf --precision-layout --layout-tolerance 0.5 --format html --out precision_report.html
+
 # 导出带原生 PDF 高亮批注的审阅 PDF（可在 Acrobat/Edge/Chrome 直接查看批注）
-diff-any --cli v1.pdf v2.pdf --format pdf --out reviewed.pdf
+diff-any --cli v1.pdf v2.pdf --precision-layout --format pdf --out reviewed.pdf
 
 # 忽略页眉页脚、页码与繁简体差异，用于 CI 检查（发现差异时退出码为 1）
 diff-any --cli v1.pdf v2.pdf \
@@ -148,7 +167,7 @@ src/
 ├── model_manager.rs      # PP-OCRv6 模型目录、热切换与流式在线下载
 ├── ocr/                  # PP-OCRv6 引擎（动态 Batch、倾斜/旋转纠偏、SHA-256 缓存）
 ├── doc/                  # 多格式解析层（PDF/图片/DOCX/DOC/PPT/Excel/CSV/MD/HTML/TXT + XY-Cut）
-├── diff/                 # 跨格式文本 Diff、移动检测、高敏感告警、表格 Diff、像素 Diff、目录 Diff
+├── diff/                 # 跨格式文本 Diff、PDF 高精度微移/样式引擎、表格/高精像素/目录 Diff
 ├── export/               # HTML5 单文件报告、原生 PDF 批注、JSON、Markdown 导出
 └── ui/                   # GPUI Kit 桌面界面（视觉/富文本/表格/文本/像素/目录视图 + Minimap）
 ```

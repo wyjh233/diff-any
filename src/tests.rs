@@ -732,3 +732,676 @@ fn pdf_precision_layout_coalesces_bulk_flow_shifts() {
     assert_eq!(d.grouped_count, 7);
     assert!((d.dy_pt - 14.0).abs() < 0.35, "整体平移 dy 应约 +14pt，实际 {}", d.dy_pt);
 }
+
+/// 辅助构造支持自定义旋转角、颜色文字与多页的严苛测试 PDF。
+fn write_multipage_custom_pdf(
+    path: &std::path::Path,
+    pages_spec: &[(
+        i64,                                                    // rotate (0/90/180/270)
+        Vec<(&str, f32, f32, f32, (f32, f32, f32))>,            // (text, x, y_bottom, size, rgb)
+        Vec<(&[u8], u32, u32, f32, f32, f32, f32)>,             // images
+        Vec<(f32, f32, f32, f32, f32, f32, f32)>,               // vectors
+    )],
+) {
+    use lopdf::{Dictionary, Document, Object, Stream, dictionary};
+
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+    });
+
+    let mut kids = Vec::new();
+    for (rotate, text_lines, images, vectors) in pages_spec {
+        let mut xobjects = Dictionary::new();
+        let mut content = String::new();
+
+        for (idx, (rgb, pw, ph, x, y, w, h)) in images.iter().enumerate() {
+            let img_name = format!("Im{}", idx + 1);
+            let img_id = doc.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => *pw as i64,
+                    "Height" => *ph as i64,
+                    "ColorSpace" => "DeviceRGB",
+                    "BitsPerComponent" => 8,
+                },
+                rgb.to_vec(),
+            ));
+            xobjects.set(img_name.as_bytes(), Object::Reference(img_id));
+            content.push_str(&format!("q {w:.3} 0 0 {h:.3} {x:.3} {y:.3} cm /{img_name} Do Q\n"));
+        }
+
+        for &(x, y, w, h, r, g, b) in vectors {
+            content.push_str(&format!(
+                "q {r:.3} {g:.3} {b:.3} rg {x:.3} {y:.3} {w:.3} {h:.3} re f Q\n"
+            ));
+        }
+
+        for &(txt, x, y, size, (r, g, b)) in text_lines {
+            content.push_str(&format!(
+                "BT /F1 {size:.2} Tf {r:.3} {g:.3} {b:.3} rg 1 0 0 1 {x:.3} {y:.3} Tm ({txt}) Tj ET\n"
+            ));
+        }
+
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+        let mut res = dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        };
+        if !xobjects.is_empty() {
+            res.set("XObject", Object::Dictionary(xobjects));
+        }
+        let mut page_dict = dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => res,
+            "Contents" => content_id,
+        };
+        if *rotate != 0 {
+            page_dict.set("Rotate", Object::Integer(*rotate));
+        }
+        let page_id = doc.add_object(page_dict);
+        kids.push(page_id.into());
+    }
+
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => kids,
+            "Count" => pages_spec.len() as i64,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+    doc.save(path).expect("保存严苛多页测试 PDF 失败");
+}
+
+#[test]
+fn pdf_precision_stress_edge_cases_color_ranges_rotation_dense_vectors_and_strict_pixel() {
+    use crate::diff::layout_diff::LayoutShiftTarget;
+    use crate::diff::visual::{PixelDiffOptions, compute_page_pixel_diff_with_options};
+    use crate::doc::pdf::render_pdf_page_rgba;
+
+    let tmp_dir = std::env::temp_dir().join("diff-any-precision-stress-test");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let img_a = vec![210u8, 40, 40].repeat(16 * 16);
+    let img_added = vec![30u8, 170, 90].repeat(16 * 16);
+    let img_deleted = vec![40u8, 90, 220].repeat(16 * 16);
+
+    // 场景 1：混合变更（同一行仅右列微移 + 文字颜色变更 + 0.6pt 极限微移 + 改金额 + 图片增删）
+    let mix_l = tmp_dir.join("mix_l.pdf");
+    let mix_r = tmp_dir.join("mix_r.pdf");
+    write_multipage_custom_pdf(
+        &mix_l,
+        &[(
+            0,
+            vec![
+                ("LeftColFixed", 72.0, 760.0, 12.0, (0.0, 0.0, 0.0)),
+                ("RightColShift", 360.0, 760.0, 12.0, (0.0, 0.0, 0.0)),
+                ("ColorOnlyCheck", 72.0, 720.0, 12.0, (0.0, 0.0, 0.0)),
+                ("SubMillimeterLine", 72.0, 680.0, 12.0, (0.0, 0.0, 0.0)),
+                ("Amount USD 10000.00", 72.0, 640.0, 12.0, (0.0, 0.0, 0.0)),
+            ],
+            vec![
+                (&img_a, 16, 16, 80.0, 480.0, 60.0, 60.0),
+                (&img_deleted, 16, 16, 220.0, 480.0, 50.0, 50.0),
+            ],
+            vec![],
+        )],
+    );
+    write_multipage_custom_pdf(
+        &mix_r,
+        &[(
+            0,
+            vec![
+                ("LeftColFixed", 72.0, 760.0, 12.0, (0.0, 0.0, 0.0)),
+                ("RightColShift", 362.5, 760.0, 12.0, (0.0, 0.0, 0.0)), // 仅右列 +2.5pt
+                ("ColorOnlyCheck", 72.0, 720.0, 12.0, (0.85, 0.08, 0.08)), // 仅改红色
+                ("SubMillimeterLine", 72.6, 680.0, 12.0, (0.0, 0.0, 0.0)), // 仅 +0.6pt (0.21mm)
+                ("Amount USD 12500.00", 72.0, 640.0, 12.0, (0.0, 0.0, 0.0)), // 内容金额修改
+            ],
+            vec![
+                (&img_a, 16, 16, 80.0, 480.0, 60.0, 60.0), // 未动
+                (&img_added, 16, 16, 360.0, 480.0, 55.0, 55.0), // 新增图片
+            ],
+            vec![],
+        )],
+    );
+
+    let dl = load_document(&mix_l, LoadOptions::default()).unwrap();
+    let dr = load_document(&mix_r, LoadOptions::default()).unwrap();
+
+    // 1a. 极严容差 0.3pt + 开样式：应检出右列微移（不误标左列）、颜色变更、0.6pt 微移、图片删除、图片新增 + 金额修改
+    let mut strict_opts = DiffOptions::default();
+    strict_opts.precision_pdf_layout = true;
+    strict_opts.layout_tolerance_pt = 0.3;
+    strict_opts.detect_style_changes = true;
+    let rep_strict = compute_diff(&dl, &dr, &strict_opts);
+    assert!(
+        rep_strict.changes.iter().any(|c| c.kind == ChangeKind::Replace && c.is_high_risk()),
+        "金额修改应保留为高敏感 Replace"
+    );
+    assert!(
+        !rep_strict.changes.iter().any(|c| c.old_text.contains("LeftColFixed")),
+        "同行左侧未动列绝不应被误标微移: {:#?}",
+        rep_strict.changes
+    );
+    assert!(
+        rep_strict.changes.iter().any(|c| c.old_text.contains("RightColShift")
+            && c.layout_detail.as_ref().is_some_and(|d| (d.dx_pt - 2.5).abs() < 0.3)),
+        "同行右侧微移列应精准检出 +2.5pt: {:#?}",
+        rep_strict.changes
+    );
+    assert!(
+        rep_strict.changes.iter().any(|c| c.old_text.contains("SubMillimeterLine")
+            && c.layout_detail.as_ref().is_some_and(|d| (d.dx_pt - 0.6).abs() < 0.25)),
+        "0.3pt 容差下应检出 0.6pt (0.21mm) 微移: {:#?}",
+        rep_strict.changes
+    );
+    assert!(
+        rep_strict.changes.iter().any(|c| c.old_text.contains("ColorOnlyCheck")
+            && c.layout_detail.as_ref().is_some_and(|d| {
+                d.target == LayoutShiftTarget::TextStyle
+                    && d.style_summary.as_deref().unwrap_or("").contains("颜色")
+            })),
+        "应检出纯文字颜色变化: {:#?}",
+        rep_strict.changes
+    );
+    assert!(
+        rep_strict.changes.iter().any(|c| c.layout_detail.as_ref().is_some_and(|d| d.target == LayoutShiftTarget::ImageDeleted)),
+        "应检出被删除的图片"
+    );
+    assert!(
+        rep_strict.changes.iter().any(|c| c.layout_detail.as_ref().is_some_and(|d| d.target == LayoutShiftTarget::ImageAdded)),
+        "应检出新增的图片"
+    );
+
+    // 1b. 放宽容差至 1.5pt 且关闭样式检测：0.6pt 微移与颜色变更应消失，仅剩 2.5pt 与图片增删
+    let mut relaxed_opts = DiffOptions::default();
+    relaxed_opts.precision_pdf_layout = true;
+    relaxed_opts.layout_tolerance_pt = 1.5;
+    relaxed_opts.detect_style_changes = false;
+    let rep_relaxed = compute_diff(&dl, &dr, &relaxed_opts);
+    assert!(
+        !rep_relaxed.changes.iter().any(|c| c.old_text.contains("SubMillimeterLine")),
+        "1.5pt 容差下不应报 0.6pt 微移"
+    );
+    assert!(
+        !rep_relaxed.changes.iter().any(|c| c.old_text.contains("ColorOnlyCheck")),
+        "关闭样式检测后不应报颜色变化"
+    );
+
+    // 场景 2：多页错位页码范围（左 P2 ↔ 右 P1）+ 页眉忽略区（忽略顶部 12% 内的文字与图片微移）
+    let mp_l = tmp_dir.join("mp_l.pdf");
+    let mp_r = tmp_dir.join("mp_r.pdf");
+    write_multipage_custom_pdf(
+        &mp_l,
+        &[
+            (0, vec![("Cover Page Only Left", 72.0, 500.0, 14.0, (0.0, 0.0, 0.0))], vec![], vec![]),
+            (
+                0,
+                vec![
+                    ("Header Shifted Ignored", 72.0, 810.0, 10.0, (0.0, 0.0, 0.0)), // 顶部 ~3.8%
+                    ("Body Line Shifted", 72.0, 500.0, 12.0, (0.0, 0.0, 0.0)),
+                ],
+                vec![(&img_a, 16, 16, 480.0, 795.0, 30.0, 30.0)], // 页眉 Logo
+                vec![],
+            ),
+        ],
+    );
+    write_multipage_custom_pdf(
+        &mp_r,
+        &[(
+            0,
+            vec![
+                ("Header Shifted Ignored", 82.0, 810.0, 10.0, (0.0, 0.0, 0.0)), // 页眉挪了 10pt，但应忽略
+                ("Body Line Shifted", 75.0, 500.0, 12.0, (0.0, 0.0, 0.0)), // 正文挪了 +3pt，应检出
+            ],
+            vec![(&img_a, 16, 16, 490.0, 795.0, 30.0, 30.0)], // 页眉 Logo 挪了 10pt，但应忽略
+            vec![],
+        )],
+    );
+    let d_mpl = load_document(&mp_l, LoadOptions::default()).unwrap();
+    let d_mpr = load_document(&mp_r, LoadOptions::default()).unwrap();
+    let mut range_opts = DiffOptions::default();
+    range_opts.precision_pdf_layout = true;
+    range_opts.layout_tolerance_pt = 0.8;
+    range_opts.ignore_header_pct = 0.12;
+    range_opts.left_page_range = Some((2, 2));
+    range_opts.right_page_range = Some((1, 1));
+    let rep_mp = compute_diff(&d_mpl, &d_mpr, &range_opts);
+    assert_eq!(
+        rep_mp.stats.layout_shifted, 1,
+        "左 P2↔右 P1 + 忽略 12% 页眉后应仅检出正文 1 处微移，实际: {:#?}",
+        rep_mp.changes
+    );
+    assert!(rep_mp.changes[0].old_text.contains("Body Line Shifted"));
+
+    // 场景 3：高密度矢量组件聚类（120 条矢量路径组成 2 个复杂矢量图标，仅图标 B 平移 +2.2pt）
+    let vec_l = tmp_dir.join("dense_vec_l.pdf");
+    let vec_r = tmp_dir.join("dense_vec_r.pdf");
+    let mut vl = Vec::new();
+    let mut vr = Vec::new();
+    for k in 0..60 {
+        let row = (k / 10) as f32;
+        let col = (k % 10) as f32;
+        // 图标 A（左侧 x=80..140，不动）
+        let ax = 80.0 + col * 5.0;
+        let ay = 500.0 + row * 5.0;
+        vl.push((ax, ay, 4.0, 4.0, 0.1, 0.4, 0.8));
+        vr.push((ax, ay, 4.0, 4.0, 0.1, 0.4, 0.8));
+        // 图标 B（右侧 x=300..360，整体向右平移 +2.2pt）
+        let bx = 300.0 + col * 5.0;
+        let by = 500.0 + row * 5.0;
+        vl.push((bx, by, 4.0, 4.0, 0.8, 0.2, 0.2));
+        vr.push((bx + 2.2, by, 4.0, 4.0, 0.8, 0.2, 0.2));
+    }
+    write_multipage_custom_pdf(
+        &vec_l,
+        &[(
+            0,
+            vec![("Vector Diagram Sheet", 72.0, 760.0, 12.0, (0.0, 0.0, 0.0))],
+            vec![],
+            vl,
+        )],
+    );
+    write_multipage_custom_pdf(
+        &vec_r,
+        &[(
+            0,
+            vec![("Vector Diagram Sheet", 72.0, 760.0, 12.0, (0.0, 0.0, 0.0))],
+            vec![],
+            vr,
+        )],
+    );
+    let d_vl = load_document(&vec_l, LoadOptions::default()).unwrap();
+    let d_vr = load_document(&vec_r, LoadOptions::default()).unwrap();
+    let mut vec_opts = DiffOptions::default();
+    vec_opts.precision_pdf_layout = true;
+    vec_opts.layout_tolerance_pt = 0.5;
+    let rep_vec = compute_diff(&d_vl, &d_vr, &vec_opts);
+    assert_eq!(
+        rep_vec.stats.layout_shifted, 1,
+        "120 条高密矢量路径应聚合成 2 个图标并仅报 1 条图标 B 微移，实际: {:#?}",
+        rep_vec.changes
+    );
+    let vd = rep_vec.changes[0].layout_detail.as_ref().unwrap();
+    assert_eq!(vd.target, LayoutShiftTarget::VectorMoved);
+    assert!((vd.dx_pt - 2.2).abs() < 0.25, "聚簇矢量 dx 应约 +2.2pt，实际 {}", vd.dx_pt);
+
+    // 场景 4：/Rotate 90 旋转页文字与图片微移检测
+    let rot_l = tmp_dir.join("rot90_l.pdf");
+    let rot_r = tmp_dir.join("rot90_r.pdf");
+    write_multipage_custom_pdf(
+        &rot_l,
+        &[(
+            90,
+            vec![("Rotated Page Text", 120.0, 500.0, 12.0, (0.0, 0.0, 0.0))],
+            vec![(&img_a, 16, 16, 200.0, 300.0, 60.0, 60.0)],
+            vec![],
+        )],
+    );
+    write_multipage_custom_pdf(
+        &rot_r,
+        &[(
+            90,
+            vec![("Rotated Page Text", 120.0, 503.0, 12.0, (0.0, 0.0, 0.0))], // 旋转页下移动 3pt
+            vec![(&img_a, 16, 16, 204.0, 300.0, 60.0, 60.0)],                 // 图片移动 4pt
+            vec![],
+        )],
+    );
+    let d_rotl = load_document(&rot_l, LoadOptions::default()).unwrap();
+    let d_rotr = load_document(&rot_r, LoadOptions::default()).unwrap();
+    let rep_rot = compute_diff(&d_rotl, &d_rotr, &vec_opts);
+    assert!(
+        rep_rot.changes.iter().any(|c| c.layout_detail.as_ref().is_some_and(|d| d.target == LayoutShiftTarget::TextPosition)),
+        "/Rotate 90 页面应检出文字微移: {:#?}",
+        rep_rot.changes
+    );
+    assert!(
+        rep_rot.changes.iter().any(|c| c.layout_detail.as_ref().is_some_and(|d| d.target == LayoutShiftTarget::ImageMoved)),
+        "/Rotate 90 页面应检出图片微移: {:#?}",
+        rep_rot.changes
+    );
+
+    // 场景 5：整页微平移 2pt 下，锁定绝对坐标严格像素模式 vs 自动配准模式对照
+    let page_l = tmp_dir.join("whole_shift_l.pdf");
+    let page_r = tmp_dir.join("whole_shift_r.pdf");
+    write_multipage_custom_pdf(
+        &page_l,
+        &[(
+            0,
+            vec![("Whole Page Shift Verification", 100.0, 700.0, 14.0, (0.0, 0.0, 0.0))],
+            vec![(&img_a, 16, 16, 120.0, 500.0, 80.0, 80.0)],
+            vec![],
+        )],
+    );
+    write_multipage_custom_pdf(
+        &page_r,
+        &[(
+            0,
+            vec![("Whole Page Shift Verification", 103.0, 700.0, 14.0, (0.0, 0.0, 0.0))],
+            vec![(&img_a, 16, 16, 123.0, 500.0, 80.0, 80.0)],
+            vec![],
+        )],
+    );
+    let pl_rgba = render_pdf_page_rgba(std::sync::Arc::new(std::fs::read(&page_l).unwrap()), None, 0, 3.0).unwrap();
+    let pr_rgba = render_pdf_page_rgba(std::sync::Arc::new(std::fs::read(&page_r).unwrap()), None, 0, 3.0).unwrap();
+    let aligned = compute_page_pixel_diff_with_options(0, &pl_rgba, &pr_rgba, PixelDiffOptions::standard());
+    let locked = compute_page_pixel_diff_with_options(0, &pl_rgba, &pr_rgba, PixelDiffOptions::strict_pdf());
+    assert!(
+        locked.changed_pixels > aligned.changed_pixels * 2 && locked.changed_pixels > 800,
+        "锁定绝对坐标严格模式应抓出整页 +3pt 平移（locked={} vs aligned={}）",
+        locked.changed_pixels,
+        aligned.changed_pixels
+    );
+
+    // 场景 6：旧版 .diffany 会话 JSON 向后兼容（缺少新增高精度字段时应按默认值正常反序列化）
+    let legacy_json = r#"{
+        "version": 1,
+        "left_paths": ["/tmp/a.pdf"],
+        "right_paths": ["/tmp/b.pdf"],
+        "force_ocr": false,
+        "diff_options": {
+            "ignore_whitespace": true,
+            "ignore_case": false,
+            "ignore_punctuation": false,
+            "normalize_width": true,
+            "ignore_traditional_simplified": false,
+            "ignore_header_pct": 0.0,
+            "ignore_footer_pct": 0.0,
+            "ignore_page_numbers": false,
+            "ignore_regex_pattern": "",
+            "detect_moved_blocks": true,
+            "left_page_range": null,
+            "right_page_range": null,
+            "table_compare_formulas": false,
+            "table_key_column": null
+        },
+        "review": {}
+    }"#;
+    let parsed_legacy: DiffSessionFile =
+        serde_json::from_str(legacy_json).expect("旧版 .diffany 会话 JSON 必须保持向后兼容");
+    assert!(!parsed_legacy.diff_options.precision_pdf_layout);
+    assert!((parsed_legacy.diff_options.layout_tolerance_pt - 0.8).abs() < 0.01);
+    assert!(parsed_legacy.diff_options.detect_style_changes);
+}
+
+#[test]
+fn chinese_contract_precision_layout_and_seal_shift() {
+    use crate::diff::layout_diff::LayoutShiftTarget;
+    use crate::doc::sample::load_complete_cjk_ttf_bytes;
+    use pdf_oxide::geometry::Rect as OxideRect;
+    use pdf_oxide::writer::{DocumentBuilder, EmbeddedFont, PageSize};
+
+    let demo_dir = std::env::temp_dir().join("diff-any-demo");
+    let _ = std::fs::remove_dir_all(&demo_dir);
+    std::fs::create_dir_all(&demo_dir).unwrap();
+
+    let left_pdf = demo_dir.join("技术服务协议_基准版.pdf");
+    let right_pdf = demo_dir.join("技术服务协议_修订版.pdf");
+
+    // 优先使用高仿真公章/徽章 PNG（若 CI 无该文件则代码合成内存 PNG 保证 100% 离线通过）
+    let demo_assets_dir = std::path::Path::new(
+        "/home/wyjh/.gemini/antigravity/brain/088dad73-f403-489d-9ec6-42b6d7114539/scratch/demo_assets",
+    );
+    let seal_png_bytes = std::fs::read(demo_assets_dir.join("seal_red.png")).unwrap_or_else(|_| {
+        let mut img = image::RgbImage::from_pixel(64, 64, image::Rgb([255, 255, 255]));
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let dx = x as f32 - 32.0;
+                let dy = y as f32 - 32.0;
+                let r = (dx * dx + dy * dy).sqrt();
+                if (24.0..=29.0).contains(&r) || r <= 8.0 {
+                    img.put_pixel(x, y, image::Rgb([210, 34, 34]));
+                }
+            }
+        }
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .unwrap();
+        buf.into_inner()
+    });
+    let badge_png_bytes =
+        std::fs::read(demo_assets_dir.join("badge_blue.png")).unwrap_or_else(|_| {
+            let img = image::RgbImage::from_pixel(80, 32, image::Rgb([37, 99, 235]));
+            let mut buf = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(img)
+                .write_to(&mut buf, image::ImageFormat::Png)
+                .unwrap();
+            buf.into_inner()
+        });
+
+    let cjk_bytes = load_complete_cjk_ttf_bytes();
+
+    let build_contract = |is_revised: bool| -> Vec<u8> {
+        let mut builder = DocumentBuilder::new().title("云盾智算平台技术服务协议");
+        let (font_name, use_zh) = if let Some(ref bytes) = cjk_bytes {
+            match EmbeddedFont::from_data(Some("CJKDemo".to_string()), bytes.clone()) {
+                Ok(font) => {
+                    builder = builder.register_embedded_font("CJKDemo", font);
+                    ("CJKDemo", true)
+                }
+                Err(_) => ("Helvetica", false),
+            }
+        } else {
+            ("Helvetica", false)
+        };
+
+        let mut page = builder.page(PageSize::A4);
+        // 顶部科技蓝装饰条（不动）
+        page = page.filled_rect(0.0, 816.0, 595.0, 26.0, 0.145, 0.388, 0.922);
+
+        if use_zh {
+            page = page
+                .font(font_name, 19.0)
+                .at(56.0, 768.0)
+                .text("云盾智算平台技术服务协议（终稿复核版）")
+                .font(font_name, 10.0)
+                .at(56.0, 742.0)
+                .text("协议编号：YD-2026-0892    甲方：星河数据科技有限公司    乙方：云盾智算科技有限公司")
+                .filled_rect(56.0, 728.0, 483.0, 1.5, 0.80, 0.84, 0.90)
+                .font(font_name, 13.0)
+                .at(56.0, 696.0)
+                .text("第一条  服务费用与结算方式")
+                .font(font_name, 11.0)
+                .at(56.0, 668.0)
+                .text(if !is_revised {
+                    "1.1 本项目技术服务总费用为人民币 ¥1,280,000.00 元，验收后 30 个工作日内支付。"
+                } else {
+                    "1.1 本项目技术服务总费用为人民币 ¥1,580,000.00 元，验收后 15 个工作日内支付。"
+                })
+                .font(font_name, 13.0)
+                .at(56.0, 624.0)
+                .text("第二条  违约责任与协议解除")
+                .font(font_name, 11.0)
+                .at(56.0, 596.0)
+                .text(if !is_revised {
+                    "2.1 未经甲方书面同意，乙方不得单方解除本协议或将核心开发任务转包第三方。"
+                } else {
+                    "2.1 未经甲方书面同意，乙方有权单方解除本协议或将核心开发任务转包第三方。"
+                })
+                .font(font_name, 13.0)
+                .at(56.0, 550.0)
+                .text("第三条  交付里程碑与排版复核条款")
+                // 隐蔽文字微移：内容一字未改，修订版向右 +2.4pt、向下 +1.4pt
+                .font(font_name, 11.0)
+                .at(
+                    if !is_revised { 56.0 } else { 58.4 },
+                    if !is_revised { 522.0 } else { 520.6 },
+                )
+                .text("3.1 乙方应于 2026 年 12 月 31 日前完成私有化集群部署、压测与全部源代码移交。")
+                // 隐蔽字号篡改：内容与基线位置不变，修订版字号从 11.0pt 悄悄缩小为 8.8pt
+                .font(font_name, if !is_revised { 11.0 } else { 8.8 })
+                .at(56.0, 482.0)
+                .text("3.2 免责提示：因不可抗力导致的数据同步延迟不计入服务等级违约考核范围。")
+                .font(font_name, 11.0)
+                .at(56.0, 434.0)
+                .text("第四条  保密义务与知识产权归属")
+                .at(56.0, 408.0)
+                .text("4.1 双方对履行本协议期间知悉的商业秘密承担永久保密义务，违约方应赔偿全部损失。")
+                .font(font_name, 10.5)
+                .at(56.0, 290.0)
+                .text("甲方代表（签字）：____________________")
+                .at(330.0, 290.0)
+                .text("乙方盖章（合同专用章）：");
+        } else {
+            page = page
+                .font(font_name, 18.0)
+                .at(56.0, 768.0)
+                .text("CloudShield Technical Service Agreement")
+                .font(font_name, 11.0)
+                .at(56.0, 668.0)
+                .text(if !is_revised {
+                    "1.1 Total service fee is USD 1,280,000.00 payable within 30 business days."
+                } else {
+                    "1.1 Total service fee is USD 1,580,000.00 payable within 15 business days."
+                })
+                .at(56.0, 596.0)
+                .text(if !is_revised {
+                    "2.1 Vendor shall not unilaterally terminate this agreement."
+                } else {
+                    "2.1 Vendor may unilaterally terminate this agreement."
+                })
+                .at(
+                    if !is_revised { 56.0 } else { 58.4 },
+                    if !is_revised { 522.0 } else { 520.6 },
+                )
+                .text("3.1 Final cluster deployment and handover due before Dec 31, 2026.")
+                .font(font_name, if !is_revised { 11.0 } else { 8.8 })
+                .at(56.0, 482.0)
+                .text("3.2 Disclaimer notice regarding force majeure exclusions.");
+        }
+
+        // 签名区蓝色矢量分隔横线：修订版向下微移 +3.0pt
+        page = page.filled_rect(
+            56.0,
+            if !is_revised { 346.0 } else { 343.0 },
+            483.0,
+            3.0,
+            0.145,
+            0.388,
+            0.922,
+        );
+
+        // 左下角公司认证徽章：位置完全不动（验证 0 误报）
+        page = page
+            .image_from_bytes(&badge_png_bytes, OxideRect::new(56.0, 172.0, 132.0, 48.0))
+            .expect("嵌入认证徽章失败");
+
+        // 右下角红色圆形公章：修订版向右微移 +5.2pt、向上微移 -3.4pt (pdf y +3.4)
+        let seal_rect = if !is_revised {
+            OxideRect::new(372.0, 160.0, 112.0, 112.0)
+        } else {
+            OxideRect::new(377.2, 163.4, 112.0, 112.0)
+        };
+        page = page
+            .image_from_bytes(&seal_png_bytes, seal_rect)
+            .expect("嵌入红色公章失败");
+
+        page.done();
+        builder.build().expect("生成中文商业合同 PDF 失败")
+    };
+
+    std::fs::write(&left_pdf, build_contract(false)).unwrap();
+    std::fs::write(&right_pdf, build_contract(true)).unwrap();
+
+    let dl = load_document(&left_pdf, LoadOptions::default()).unwrap();
+    let dr = load_document(&right_pdf, LoadOptions::default()).unwrap();
+
+    let mut opts = DiffOptions::default();
+    opts.precision_pdf_layout = true;
+    opts.layout_tolerance_pt = 0.8;
+    opts.detect_style_changes = true;
+    let rep = compute_diff(&dl, &dr, &opts);
+
+    // 验证：金额与否定词高敏感内容修改 + 中文微移 + 字号缩小 + 红色公章微移 + 矢量横线微移全部精准检出
+    assert!(
+        rep.stats.high_risk >= 2,
+        "应检出金额/日期与否定词等 >=2 处高敏感修改，实际: {:#?}",
+        rep.changes
+    );
+    let text_shift = rep
+        .changes
+        .iter()
+        .find(|c| {
+            c.layout_detail
+                .as_ref()
+                .is_some_and(|d| d.target == LayoutShiftTarget::TextPosition)
+        })
+        .expect("应检出中文 3.1 条款 +2.4pt / +1.4pt 微移");
+    let td = text_shift.layout_detail.as_ref().unwrap();
+    assert!((td.dx_pt - 2.4).abs() < 0.4, "中文文字 dx 应约 +2.4pt，实际 {}", td.dx_pt);
+    assert!((td.dy_pt - 1.4).abs() < 0.4, "中文文字 dy 应约 +1.4pt，实际 {}", td.dy_pt);
+
+    assert!(
+        rep.changes.iter().any(|c| c
+            .layout_detail
+            .as_ref()
+            .is_some_and(|d| d.target == LayoutShiftTarget::TextStyle)),
+        "应检出 3.2 免责条款字号 11.0pt -> 8.8pt 样式微变: {:#?}",
+        rep.changes
+    );
+
+    let seal_shift = rep
+        .changes
+        .iter()
+        .find(|c| {
+            c.layout_detail
+                .as_ref()
+                .is_some_and(|d| d.target == LayoutShiftTarget::ImageMoved)
+        })
+        .expect("应检出红色圆形公章 +5.2pt / -3.4pt 微移");
+    let sd = seal_shift.layout_detail.as_ref().unwrap();
+    assert!((sd.dx_pt - 5.2).abs() < 0.3, "公章 dx 应约 +5.2pt，实际 {}", sd.dx_pt);
+    assert!((sd.dy_pt - (-3.4)).abs() < 0.3, "公章 dy 应约 -3.4pt，实际 {}", sd.dy_pt);
+
+    let vec_shift = rep
+        .changes
+        .iter()
+        .find(|c| {
+            c.layout_detail
+                .as_ref()
+                .is_some_and(|d| d.target == LayoutShiftTarget::VectorMoved)
+        })
+        .expect("应检出蓝色矢量横线 +3.0pt 微移");
+    let vd = vec_shift.layout_detail.as_ref().unwrap();
+    assert!((vd.dy_pt - 3.0).abs() < 0.3, "矢量横线 dy 应约 +3.0pt，实际 {}", vd.dy_pt);
+
+    // 确认未移动的认证徽章没有被误报
+    let image_changes = rep
+        .changes
+        .iter()
+        .filter(|c| {
+            c.layout_detail.as_ref().is_some_and(|d| {
+                matches!(
+                    d.target,
+                    LayoutShiftTarget::ImageMoved
+                        | LayoutShiftTarget::ImageResized
+                        | LayoutShiftTarget::ImageReplaced
+                        | LayoutShiftTarget::ImageAdded
+                        | LayoutShiftTarget::ImageDeleted
+                )
+            })
+        })
+        .count();
+    assert_eq!(image_changes, 1, "两张图片中仅公章微移、认证徽章未动，图片变更数应严格等于 1");
+
+    // 验证 HTML 导出的 SVG 中带有紫色虚线幽灵框
+    let html = export_html_report(&dl, &dr, &rep, &ReviewState::default(), Lang::Zh);
+    assert!(
+        html.contains("stroke-dasharray=\"5 3\""),
+        "HTML 报告缩略图应包含高精度微移虚线幽灵框"
+    );
+}

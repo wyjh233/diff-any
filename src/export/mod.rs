@@ -245,12 +245,12 @@ pub fn export_html_report(
                 let l_boxes = report
                     .left_page_highlights
                     .get(p_idx)
-                    .map(|v| build_svg_overlay_rects(v))
+                    .map(|v| build_svg_overlay_rects(v, report, true))
                     .unwrap_or_default();
                 let r_boxes = report
                     .right_page_highlights
                     .get(p_idx)
-                    .map(|v| build_svg_overlay_rects(v))
+                    .map(|v| build_svg_overlay_rects(v, report, false))
                     .unwrap_or_default();
 
                 visual_previews_html.push_str(&format!(
@@ -775,16 +775,29 @@ fn build_pdf_annot_contents(change_id: usize, report: &DiffReport, review: &Revi
     let Some(c) = report.changes.get(change_id) else {
         return format!("DiffAny #{}", change_id + 1);
     };
-    let mut s = format!("#{} [{}]", c.id + 1, c.kind.label());
+    let kind_label = match (&c.kind, &c.layout_detail) {
+        (ChangeKind::LayoutShift, Some(d)) => d.target.label_zh(),
+        (k, _) => k.label(),
+    };
+    let mut s = format!("#{} [{}]", c.id + 1, kind_label);
     if !c.risks.is_empty() {
         let tags: Vec<&str> = c.risks.iter().map(|r| r.label()).collect();
         s.push_str(&format!(" [高敏感: {}]", tags.join("/")));
     }
-    if !c.old_text.is_empty() {
-        s.push_str(&format!("\n原文: {}", c.old_text));
-    }
-    if !c.new_text.is_empty() {
-        s.push_str(&format!("\n修订: {}", c.new_text));
+    if c.kind == ChangeKind::LayoutShift {
+        if !c.old_text.is_empty() {
+            s.push_str(&format!("\n对象: {}", c.old_text));
+        }
+        if !c.new_text.is_empty() {
+            s.push_str(&format!("\n变更: {}", c.new_text));
+        }
+    } else {
+        if !c.old_text.is_empty() {
+            s.push_str(&format!("\n原文: {}", c.old_text));
+        }
+        if !c.new_text.is_empty() {
+            s.push_str(&format!("\n修订: {}", c.new_text));
+        }
     }
     let note = review.note(c.id);
     if !note.is_empty() {
@@ -820,9 +833,35 @@ fn render_doc_page_thumb_b64(doc: &LoadedDocument, page_index: usize) -> Option<
     Some(base64::engine::general_purpose::STANDARD.encode(buf.into_inner()))
 }
 
-fn build_svg_overlay_rects(boxes: &[crate::diff::HighlightBox]) -> String {
+fn build_svg_overlay_rects(
+    boxes: &[crate::diff::HighlightBox],
+    report: &DiffReport,
+    is_left: bool,
+) -> String {
     let mut out = String::new();
     for b in boxes {
+        if b.kind == ChangeKind::LayoutShift {
+            if let Some(detail) = report
+                .changes
+                .get(b.change_id)
+                .and_then(|c| c.layout_detail.as_ref())
+            {
+                let ghost = if is_left {
+                    detail.ghost_right_rect
+                } else {
+                    detail.ghost_left_rect
+                };
+                if let Some(g) = ghost {
+                    out.push_str(&format!(
+                        r##"<rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="3" fill="none" stroke="#7c3aed" stroke-opacity="0.65" stroke-width="1.6" stroke-dasharray="5 3" />"##,
+                        g.x * 1000.0,
+                        g.y * 1000.0,
+                        (g.w * 1000.0).max(4.0),
+                        (g.h * 1000.0).max(6.0),
+                    ));
+                }
+            }
+        }
         let (fill, stroke) = match b.kind {
             ChangeKind::Replace => ("rgba(245,158,11,0.32)", "#d97706"),
             ChangeKind::Insert => ("rgba(16,185,129,0.30)", "#059669"),

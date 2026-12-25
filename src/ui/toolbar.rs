@@ -305,6 +305,9 @@ impl DiffAnyApp {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     let next = !this.diff_options.precision_pdf_layout;
                                     this.diff_options.precision_pdf_layout = next;
+                                    if !next && this.filter == super::DiffFilter::LayoutShift {
+                                        this.filter = super::DiffFilter::All;
+                                    }
                                     // 同步像素比对模式：开启高精排版时自动切入 216 DPI 绝对坐标严格模式
                                     if next && !this.pixel_diff_options.strict_precision {
                                         this.pixel_diff_options =
@@ -582,6 +585,11 @@ impl DiffAnyApp {
                                         move |checked, _, cx| {
                                             e_prec.update(cx, |app, cx| {
                                                 app.diff_options.precision_pdf_layout = *checked;
+                                                if !*checked
+                                                    && app.filter == super::DiffFilter::LayoutShift
+                                                {
+                                                    app.filter = super::DiffFilter::All;
+                                                }
                                                 app.recompute_diff();
                                                 cx.notify();
                                             });

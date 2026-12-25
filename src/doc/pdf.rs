@@ -849,8 +849,8 @@ impl<'a> Device<'a> for LayoutObjectCollector {
     fn pop_transparency_group(&mut self) {}
 }
 
-/// 当单页矢量路径过多（如复杂插图或转曲文字 > 64 条）时，按空间邻近度聚合成组件块，
-/// 并重新生成平移无关组合指纹，避免上千条细碎子路径刷屏且依然能精准定位整体微移。
+/// 当单页矢量路径过多（如复杂插图或转曲文字 > 64 条）时，利用空间网格哈希（均摊 O(N)）
+/// 按空间邻近度聚合成组件块，并重新生成平移无关组合指纹，兼顾大页性能与精准微移定位。
 fn coalesce_dense_vectors(
     vectors: Vec<PageGraphicObject>,
     render_w: f32,
@@ -860,10 +860,30 @@ fn coalesce_dense_vectors(
         return vectors;
     }
 
+    const MARGIN_PT: f32 = 3.0;
+    const CELL_PT: f32 = 16.0;
+
     let n = vectors.len();
+    let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::with_capacity(n);
+    for (idx, obj) in vectors.iter().enumerate() {
+        let (x, y, w, h) = obj.rect_pt;
+        let gx0 = ((x - MARGIN_PT) / CELL_PT).floor() as i32;
+        let gy0 = ((y - MARGIN_PT) / CELL_PT).floor() as i32;
+        let gx1 = ((x + w + MARGIN_PT) / CELL_PT).floor() as i32;
+        let gy1 = ((y + h + MARGIN_PT) / CELL_PT).floor() as i32;
+        // 避免超大跨页背景边框塞满成千上万个网格桶
+        if (gx1 - gx0) > 64 || (gy1 - gy0) > 64 {
+            continue;
+        }
+        for gy in gy0..=gy1 {
+            for gx in gx0..=gx1 {
+                grid.entry((gx, gy)).or_default().push(idx);
+            }
+        }
+    }
+
     let mut visited = vec![false; n];
     let mut clusters: Vec<PageGraphicObject> = Vec::new();
-    const MARGIN_PT: f32 = 3.0;
 
     for start in 0..n {
         if visited[start] {
@@ -885,16 +905,30 @@ fn coalesce_dense_vectors(
             max_x = max_x.max(cx + cw);
             max_y = max_y.max(cy + ch);
 
-            for cand in 0..n {
-                if visited[cand] {
-                    continue;
-                }
-                let (ox, oy, ow, oh) = vectors[cand].rect_pt;
-                let h_overlap = ox <= cx + cw + MARGIN_PT && ox + ow + MARGIN_PT >= cx;
-                let v_overlap = oy <= cy + ch + MARGIN_PT && oy + oh + MARGIN_PT >= cy;
-                if h_overlap && v_overlap {
-                    visited[cand] = true;
-                    queue.push(cand);
+            let gx0 = ((cx - MARGIN_PT) / CELL_PT).floor() as i32;
+            let gy0 = ((cy - MARGIN_PT) / CELL_PT).floor() as i32;
+            let gx1 = ((cx + cw + MARGIN_PT) / CELL_PT).floor() as i32;
+            let gy1 = ((cy + ch + MARGIN_PT) / CELL_PT).floor() as i32;
+            if (gx1 - gx0) > 64 || (gy1 - gy0) > 64 {
+                continue;
+            }
+            for gy in gy0..=gy1 {
+                for gx in gx0..=gx1 {
+                    let Some(bucket) = grid.get(&(gx, gy)) else {
+                        continue;
+                    };
+                    for &cand in bucket {
+                        if visited[cand] {
+                            continue;
+                        }
+                        let (ox, oy, ow, oh) = vectors[cand].rect_pt;
+                        let h_overlap = ox <= cx + cw + MARGIN_PT && ox + ow + MARGIN_PT >= cx;
+                        let v_overlap = oy <= cy + ch + MARGIN_PT && oy + oh + MARGIN_PT >= cy;
+                        if h_overlap && v_overlap {
+                            visited[cand] = true;
+                            queue.push(cand);
+                        }
+                    }
                 }
             }
         }

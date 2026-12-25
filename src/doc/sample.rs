@@ -26,7 +26,7 @@ pub fn generate_sample_pdfs() -> Result<(PathBuf, PathBuf)> {
     Ok((left_path, right_path))
 }
 
-fn load_complete_cjk_ttf_bytes() -> Option<Vec<u8>> {
+pub fn load_complete_cjk_ttf_bytes() -> Option<Vec<u8>> {
     for path in find_system_cjk_fonts() {
         let Ok(raw) = std::fs::read(&path) else {
             continue;

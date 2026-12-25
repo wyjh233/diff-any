@@ -36,7 +36,9 @@ impl ReviewDecision {
 /// 审阅状态与批注集合（用于 UI 展示、会话保存与报告导出共享）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReviewState {
+    #[serde(default)]
     pub decisions: BTreeMap<usize, ReviewDecision>,
+    #[serde(default)]
     pub notes: BTreeMap<usize, String>,
 }
 

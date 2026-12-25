@@ -1320,15 +1320,16 @@ impl DiffAnyApp {
                 })
                 .await;
 
-            let _ = this.update(cx, |app, cx| {
+            let _ = this.update_in(cx, |app, window, cx| {
                 app.pixel_computing = false;
-                // 若计算期间用户切换了像素精度参数，则放弃过期批次并按最新参数重新触发
+                // 若计算期间用户切换了像素精度或配准参数，则放弃过期批次并立刻按最新参数重启计算
                 if app.pixel_diff_options == pixel_opts {
                     for item in computed {
                         app.pixel_diffs.insert(item.page_index, item);
                     }
                 } else {
                     app.pixel_diffs.clear();
+                    app.ensure_pixel_diffs_computed(window, cx);
                 }
                 cx.notify();
             });
