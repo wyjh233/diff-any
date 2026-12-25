@@ -1,0 +1,25 @@
+# Build outputs & packaged artifacts
+/target/
+/dist/
+*.zip
+*.tar.gz
+*.exe
+*.msi
+
+# Runtime shared libraries & large OCR model weights (downloaded via Release or in-app Model Manager)
+/runtime/
+/models/*.onnx
+/models/*.yml
+/models/*.yaml
+/models/*.txt
+*.dll
+*.so
+*.so.*
+*.dylib
+
+# User review sessions & OS/IDE artifacts
+*.diffany
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

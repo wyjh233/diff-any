@@ -1,0 +1,140 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  ORT_VERSION: "1.24.4"
+  DML_NUGET_VERSION: "1.15.4"
+
+jobs:
+  build-release:
+    name: Build Release (${{ matrix.artifact }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: DiffAny-Windows-x64-Portable
+            bin: diff-any.exe
+            ext: zip
+            features: ""
+          - os: macos-14
+            target: aarch64-apple-darwin
+            artifact: DiffAny-macOS-arm64
+            bin: diff-any
+            ext: tar.gz
+            features: ""
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: DiffAny-Linux-x64
+            bin: diff-any
+            ext: tar.gz
+            features: "--features x11"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libvulkan-dev libfontconfig1-dev libxcb1-dev libxcb-xkb-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.target }} ${{ matrix.features }}
+
+      - name: Download PP-OCRv6 Small ONNX weights
+        shell: bash
+        run: |
+          mkdir -p staging/${{ matrix.artifact }}/models
+          curl -fSL -o staging/${{ matrix.artifact }}/models/ppocr_v6_small_det.onnx \
+            https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/main/inference.onnx
+          curl -fSL -o staging/${{ matrix.artifact }}/models/ppocr_v6_small_rec.onnx \
+            https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/main/inference.onnx
+          curl -fSL -o staging/${{ matrix.artifact }}/models/ppocr_v6_small_rec.yml \
+            https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/main/inference.yml
+
+      - name: Bundle Windows DirectML runtime & App-Local CRT
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dest = "staging/${{ matrix.artifact }}"
+          Copy-Item "target/${{ matrix.target }}/release/diff-any.exe" "$dest/"
+          Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime.DirectML/${{ env.ORT_VERSION }}" -OutFile "ort_dml.nupkg"
+          Expand-Archive -Path "ort_dml.nupkg" -DestinationPath "ort_dml"
+          Copy-Item "ort_dml/runtimes/win-x64/native/onnxruntime.dll" "$dest/"
+          Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.AI.DirectML/${{ env.DML_NUGET_VERSION }}" -OutFile "dml.nupkg"
+          Expand-Archive -Path "dml.nupkg" -DestinationPath "dml"
+          Copy-Item "dml/bin/x64-win/DirectML.dll" "$dest/"
+          $crtDirs = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending
+          if ($crtDirs) {
+            foreach ($dll in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll")) {
+              $src = Join-Path $crtDirs[0].FullName $dll
+              if (Test-Path $src) { Copy-Item $src "$dest/" }
+            }
+          }
+          Compress-Archive -Path "$dest" -DestinationPath "${{ matrix.artifact }}.zip" -Force
+
+      - name: Bundle macOS CoreML runtime
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          DEST="staging/${{ matrix.artifact }}"
+          cp "target/${{ matrix.target }}/release/diff-any" "$DEST/"
+          curl -fSL -o ort.tgz "https://github.com/microsoft/onnxruntime/releases/download/v${{ env.ORT_VERSION }}/onnxruntime-osx-arm64-${{ env.ORT_VERSION }}.tgz"
+          tar -xzf ort.tgz
+          cp onnxruntime-osx-arm64-${{ env.ORT_VERSION }}/lib/libonnxruntime*.dylib "$DEST/"
+          tar -czf "${{ matrix.artifact }}.tar.gz" -C staging "${{ matrix.artifact }}"
+
+      - name: Bundle Linux runtime
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          DEST="staging/${{ matrix.artifact }}"
+          cp "target/${{ matrix.target }}/release/diff-any" "$DEST/"
+          curl -fSL -o ort.tgz "https://github.com/microsoft/onnxruntime/releases/download/v${{ env.ORT_VERSION }}/onnxruntime-linux-x64-${{ env.ORT_VERSION }}.tgz"
+          tar -xzf ort.tgz
+          cp onnxruntime-linux-x64-${{ env.ORT_VERSION }}/lib/libonnxruntime.so* "$DEST/"
+          tar -czf "${{ matrix.artifact }}.tar.gz" -C staging "${{ matrix.artifact }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}.${{ matrix.ext }}
+
+  publish-release:
+    needs: build-release
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true
