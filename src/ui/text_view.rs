@@ -173,6 +173,11 @@ impl DiffAnyApp {
                 palette.row_mov_bg,
                 palette.moved_border,
             ),
+            Some(ChangeKind::LayoutShift) => (
+                palette.row_layout_bg,
+                palette.row_layout_bg,
+                palette.layout_border,
+            ),
         };
 
         let left_gutter = row.left_loc.unwrap_or_else(|| "—".to_string());

@@ -4,16 +4,22 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use gpui_kit::RenderImage;
-use hayro::hayro_interpret::InterpreterSettings;
-use hayro::hayro_interpret::font::{FallbackFontQuery, FontData, FontQuery};
+use hayro::hayro_interpret::font::{FallbackFontQuery, FontData, FontQuery, GlyphRun};
+use hayro::hayro_interpret::util::TransformExt;
+use hayro::hayro_interpret::{
+    BlendMode, CacheKey, ClipPath, Context as InterpretContext, Device, DrawMode, DrawProps, Image,
+    ImageDrawProps, InterpreterCache, InterpreterSettings, Paint, SoftMask, interpret_page,
+};
 use hayro::hayro_syntax::Pdf as HayroPdf;
-use hayro::kurbo;
+use hayro::hayro_syntax::page::Page as HayroPage;
+use hayro::kurbo::{self, BezPath, PathEl, Rect, Shape};
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::vello_cpu::peniko::ImageAlphaType;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
 use image::{DynamicImage, Frame, RgbaImage};
 use pdf_oxide::document::PdfDocument;
-use pdf_oxide::layout::{TextChar, TextSpan};
+use pdf_oxide::layout::{FontWeight, TextChar, TextSpan};
+use sha2::{Digest, Sha256};
 use smallvec::smallvec;
 
 use crate::ocr;
@@ -21,8 +27,8 @@ use crate::ocr;
 use super::layout::{PositionedItem, reorder_reading_order_xy_cut};
 use super::tokenize::{MappedChar, build_visual_lines, tokenize_mapped_chars};
 use super::{
-    DocAnchor, DocFormat, DocPayload, DocToken, LoadOptions, LoadedDocument, NormRect,
-    RenderedPage, TextLine, TokenKind, VisualPage,
+    DocAnchor, DocFormat, DocPayload, DocToken, GraphicObjectKind, LoadOptions, LoadedDocument,
+    NormRect, PageGraphicObject, RenderedPage, TextLine, TextStyleMeta, TokenKind, VisualPage,
 };
 
 struct SystemFontRegistry {
@@ -323,6 +329,7 @@ pub fn load_pdf(path: &Path, options: LoadOptions) -> Result<LoadedDocument> {
                                 .map(|c| MappedChar {
                                     ch: c.ch,
                                     rect: c.rect,
+                                    style: None,
                                 })
                                 .collect();
                             tokenize_mapped_chars(page_idx, &mapped, &mut page_tokens);
@@ -338,6 +345,7 @@ pub fn load_pdf(path: &Path, options: LoadOptions) -> Result<LoadedDocument> {
                                         line.rect.h,
                                     ),
                                 },
+                                style: None,
                             });
                             page_lines.push(TextLine {
                                 location_index: page_idx,
@@ -358,12 +366,17 @@ pub fn load_pdf(path: &Path, options: LoadOptions) -> Result<LoadedDocument> {
             page_lines = build_visual_lines(page_idx, &page_tokens);
         }
 
+        let page_objects = hayro_page
+            .map(|hp| extract_page_graphic_objects(hp, render_w, render_h, &interpreter_settings))
+            .unwrap_or_default();
+
         all_tokens.extend(page_tokens);
         all_lines.extend(page_lines);
         pages.push(VisualPage {
             width_pt: render_w,
             height_pt: render_h,
             ocr_applied,
+            objects: page_objects,
         });
     }
 
@@ -473,6 +486,7 @@ fn extract_pdf_page_tokens(
                         page_index: page_idx,
                         rect: ws_rect,
                     },
+                    style: None,
                 });
             } else {
                 let gap = span_norm.x - prev.right();
@@ -495,11 +509,13 @@ fn extract_pdf_page_tokens(
                             page_index: page_idx,
                             rect: ws_rect,
                         },
+                        style: None,
                     });
                 }
             }
         }
 
+        let span_style = Some(Arc::new(span_style_meta(span)));
         let chars: Vec<TextChar> = span.to_chars();
         let mapped: Vec<MappedChar> = chars
             .into_iter()
@@ -512,6 +528,7 @@ fn extract_pdf_page_tokens(
                     render_h,
                     pdf_to_render,
                 ),
+                style: span_style.clone(),
             })
             .collect();
 
@@ -520,6 +537,408 @@ fn extract_pdf_page_tokens(
     }
 
     tokens
+}
+
+/// 剥离 PDF 字体子集随机前缀（如 `ABCDEF+SimSun` -> `SimSun`），避免重新导出 PDF 引起误报。
+fn normalize_pdf_font_name(raw: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches('/');
+    let bytes = trimmed.as_bytes();
+    if bytes.len() > 7
+        && bytes[6] == b'+'
+        && bytes[..6].iter().all(|b| b.is_ascii_uppercase())
+    {
+        trimmed[7..].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn span_style_meta(span: &TextSpan) -> TextStyleMeta {
+    let is_bold = matches!(
+        span.font_weight,
+        FontWeight::SemiBold | FontWeight::Bold | FontWeight::ExtraBold | FontWeight::Black
+    );
+    TextStyleMeta {
+        font_name: normalize_pdf_font_name(&span.font_name),
+        font_size: span.font_size,
+        is_bold,
+        is_italic: span.is_italic,
+        color_rgb: [
+            (span.color.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (span.color.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (span.color.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+        ],
+    }
+}
+
+/// 通过 `hayro_interpret::Device` 零光栅化解析单页 PDF 内容流，精确提取图片与矢量图形包围盒（pt 精度）与内容指纹。
+fn extract_page_graphic_objects<'a>(
+    page: &'a HayroPage<'a>,
+    render_w: f32,
+    render_h: f32,
+    interpreter_settings: &InterpreterSettings,
+) -> Vec<PageGraphicObject> {
+    let rw = render_w.max(1.0);
+    let rh = render_h.max(1.0);
+    let page_rect = Rect::new(0.0, 0.0, rw as f64, rh as f64);
+    let initial_transform = page.initial_transform(true).to_kurbo();
+    let interp_cache = InterpreterCache::new();
+    let mut ctx = InterpretContext::new(
+        initial_transform,
+        page_rect,
+        &interp_cache,
+        page.xref(),
+        interpreter_settings.clone(),
+    );
+
+    let mut collector = LayoutObjectCollector {
+        page_rect,
+        render_w: rw,
+        render_h: rh,
+        clip_stack: Vec::new(),
+        images: Vec::new(),
+        vectors: Vec::new(),
+    };
+
+    interpret_page(page, &mut ctx, &mut collector);
+
+    let mut objects = collector.images;
+    let vectors = coalesce_dense_vectors(collector.vectors, rw, rh);
+    objects.extend(vectors);
+    objects
+}
+
+struct LayoutObjectCollector {
+    page_rect: Rect,
+    render_w: f32,
+    render_h: f32,
+    clip_stack: Vec<Rect>,
+    images: Vec<PageGraphicObject>,
+    vectors: Vec<PageGraphicObject>,
+}
+
+impl LayoutObjectCollector {
+    fn current_clip(&self) -> Rect {
+        self.clip_stack
+            .last()
+            .copied()
+            .unwrap_or(self.page_rect)
+    }
+
+    fn clip_to_visible(&self, bbox: Rect) -> Option<Rect> {
+        let vis = bbox.intersect(self.current_clip());
+        if vis.width() <= 0.05 || vis.height() <= 0.05 {
+            None
+        } else {
+            Some(vis)
+        }
+    }
+
+    fn make_norm(&self, rect: Rect) -> NormRect {
+        NormRect::new(
+            (rect.x0 as f32) / self.render_w,
+            (rect.y0 as f32) / self.render_h,
+            (rect.width() as f32) / self.render_w,
+            (rect.height() as f32) / self.render_h,
+        )
+    }
+}
+
+fn transform_rotation_deg(affine: kurbo::Affine) -> f32 {
+    let [a, b, _, _, _, _] = affine.as_coeffs();
+    if a.abs() < 1e-9 && b.abs() < 1e-9 {
+        return 0.0;
+    }
+    let deg = b.atan2(a).to_degrees() as f32;
+    if deg.abs() < 0.05 { 0.0 } else { deg }
+}
+
+fn paint_rgba8(paint: &Paint<'_>) -> Option<[u8; 4]> {
+    match paint {
+        Paint::Color(c) => Some(c.to_rgba().to_rgba8()),
+        Paint::Pattern(_) => None,
+    }
+}
+
+fn digest_prefix16(hasher: Sha256) -> [u8; 16] {
+    let full = hasher.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&full[..16]);
+    out
+}
+
+impl<'a> Device<'a> for LayoutObjectCollector {
+    fn draw_path(&mut self, path: &BezPath, props: DrawProps<'a>, draw_mode: &DrawMode) {
+        if matches!(draw_mode, DrawMode::Invisible) || self.vectors.len() >= 1500 {
+            return;
+        }
+        let rgba = paint_rgba8(&props.paint);
+        if let Some([_, _, _, a]) = rgba {
+            if a < 8 {
+                return;
+            }
+        }
+
+        let raw_bbox = props.transform.transform_rect_bbox(path.bounding_box());
+        let [a, b, c, d, _, _] = props.transform.as_coeffs();
+        let scale = ((a * a + b * b).sqrt() + (c * c + d * d).sqrt()) * 0.5;
+        let inflate = match draw_mode {
+            DrawMode::Stroke(sp) | DrawMode::FillAndStroke(_, sp) => {
+                ((sp.line_width as f64) * 0.5 * scale.max(0.1)).max(0.25)
+            }
+            DrawMode::Fill(_) | DrawMode::Invisible => 0.0,
+        };
+        let bbox = raw_bbox.inflate(inflate, inflate);
+        let Some(vis) = self.clip_to_visible(bbox) else {
+            return;
+        };
+
+        let w = vis.width() as f32;
+        let h = vis.height() as f32;
+        // 保留显著图形及细分隔线（宽或高 >= 10pt 且厚度 >= 0.25pt），过滤微尘点
+        let is_line = (w >= 10.0 && h >= 0.25) || (h >= 10.0 && w >= 0.25);
+        let is_shape = w >= 2.0 && h >= 2.0;
+        if !is_line && !is_shape {
+            return;
+        }
+
+        // 过滤覆盖页面 >= 92% 的纯白背景底板矩形
+        let page_area = (self.render_w * self.render_h).max(1.0);
+        let is_white = rgba.is_some_and(|[r, g, b, _]| r >= 248 && g >= 248 && b >= 248);
+        if is_white && (w * h) >= page_area * 0.92 {
+            return;
+        }
+
+        // 平移无关的相对几何 + 颜色指纹（量化至 0.1 pt），用于匹配同一矢量图形的微小位移
+        let mut hasher = Sha256::new();
+        hasher.update(match draw_mode {
+            DrawMode::Fill(_) => b"F" as &[u8],
+            DrawMode::Stroke(_) => b"S",
+            DrawMode::FillAndStroke(_, _) => b"B",
+            DrawMode::Invisible => b"I",
+        });
+        if let Some(c) = rgba {
+            hasher.update(c);
+        } else {
+            hasher.update(props.paint.cache_key().to_le_bytes());
+        }
+        let ox = raw_bbox.x0;
+        let oy = raw_bbox.y0;
+        let feed_pt = |h: &mut Sha256, pt: kurbo::Point| {
+            let t = props.transform * pt;
+            let qx = ((t.x - ox) * 10.0).round() as i32;
+            let qy = ((t.y - oy) * 10.0).round() as i32;
+            h.update(qx.to_le_bytes());
+            h.update(qy.to_le_bytes());
+        };
+        for el in path.elements().iter().take(256) {
+            match *el {
+                PathEl::MoveTo(p) => {
+                    hasher.update(b"M");
+                    feed_pt(&mut hasher, p);
+                }
+                PathEl::LineTo(p) => {
+                    hasher.update(b"L");
+                    feed_pt(&mut hasher, p);
+                }
+                PathEl::QuadTo(p1, p2) => {
+                    hasher.update(b"Q");
+                    feed_pt(&mut hasher, p1);
+                    feed_pt(&mut hasher, p2);
+                }
+                PathEl::CurveTo(p1, p2, p3) => {
+                    hasher.update(b"C");
+                    feed_pt(&mut hasher, p1);
+                    feed_pt(&mut hasher, p2);
+                    feed_pt(&mut hasher, p3);
+                }
+                PathEl::ClosePath => {
+                    hasher.update(b"Z");
+                }
+            }
+        }
+
+        self.vectors.push(PageGraphicObject {
+            kind: GraphicObjectKind::Vector,
+            rect_pt: (vis.x0 as f32, vis.y0 as f32, w, h),
+            norm: self.make_norm(vis),
+            content_hash: digest_prefix16(hasher),
+            pixel_size: None,
+            color_rgb: rgba.map(|[r, g, b, _]| [r, g, b]),
+            rotation_deg: transform_rotation_deg(props.transform),
+        });
+    }
+
+    fn push_clip_path(&mut self, clip_path: &ClipPath) {
+        let cur = self.current_clip();
+        let next = cur.intersect(clip_path.path.bounding_box());
+        self.clip_stack.push(next);
+    }
+
+    fn push_clip_rect(&mut self, rect: &Rect) {
+        let cur = self.current_clip();
+        self.clip_stack.push(cur.intersect(*rect));
+    }
+
+    fn push_transparency_group(
+        &mut self,
+        _: f32,
+        _: Option<SoftMask<'a>>,
+        _: BlendMode,
+        _: bool,
+        _: bool,
+    ) {
+    }
+
+    fn draw_glyph_run(
+        &mut self,
+        _: &GlyphRun<'_, 'a>,
+        _: DrawProps<'a>,
+        _: &DrawMode,
+    ) {
+    }
+
+    fn draw_image(&mut self, image: Image<'a, '_>, props: ImageDrawProps<'a>) {
+        let img_w = image.width();
+        let img_h = image.height();
+        if img_w == 0 || img_h == 0 || self.images.len() >= 512 {
+            return;
+        }
+        let local = Rect::new(0.0, 0.0, img_w as f64, img_h as f64);
+        let bbox = props.transform.transform_rect_bbox(local);
+        let Some(vis) = self.clip_to_visible(bbox) else {
+            return;
+        };
+        let w = vis.width() as f32;
+        let h = vis.height() as f32;
+        if w < 1.5 || h < 1.5 {
+            return;
+        }
+
+        let mut hasher = Sha256::new();
+        hasher.update(img_w.to_le_bytes());
+        hasher.update(img_h.to_le_bytes());
+        let color_rgb = match &image {
+            Image::Raster(r) => {
+                hasher.update(b"R");
+                hasher.update(r.stream().raw_data().as_ref());
+                None
+            }
+            Image::Stencil(s) => {
+                hasher.update(b"S");
+                hasher.update(s.stream().raw_data().as_ref());
+                None
+            }
+        };
+
+        self.images.push(PageGraphicObject {
+            kind: GraphicObjectKind::Image,
+            rect_pt: (vis.x0 as f32, vis.y0 as f32, w, h),
+            norm: self.make_norm(vis),
+            content_hash: digest_prefix16(hasher),
+            pixel_size: Some((img_w, img_h)),
+            color_rgb,
+            rotation_deg: transform_rotation_deg(props.transform),
+        });
+    }
+
+    fn pop_clip(&mut self) {
+        self.clip_stack.pop();
+    }
+
+    fn pop_transparency_group(&mut self) {}
+}
+
+/// 当单页矢量路径过多（如复杂插图或转曲文字 > 64 条）时，按空间邻近度聚合成组件块，
+/// 并重新生成平移无关组合指纹，避免上千条细碎子路径刷屏且依然能精准定位整体微移。
+fn coalesce_dense_vectors(
+    vectors: Vec<PageGraphicObject>,
+    render_w: f32,
+    render_h: f32,
+) -> Vec<PageGraphicObject> {
+    if vectors.len() <= 64 {
+        return vectors;
+    }
+
+    let n = vectors.len();
+    let mut visited = vec![false; n];
+    let mut clusters: Vec<PageGraphicObject> = Vec::new();
+    const MARGIN_PT: f32 = 3.0;
+
+    for start in 0..n {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        let mut queue = vec![start];
+        let mut members = Vec::new();
+        let mut min_x = vectors[start].rect_pt.0;
+        let mut min_y = vectors[start].rect_pt.1;
+        let mut max_x = min_x + vectors[start].rect_pt.2;
+        let mut max_y = min_y + vectors[start].rect_pt.3;
+
+        while let Some(cur) = queue.pop() {
+            members.push(cur);
+            let (cx, cy, cw, ch) = vectors[cur].rect_pt;
+            min_x = min_x.min(cx);
+            min_y = min_y.min(cy);
+            max_x = max_x.max(cx + cw);
+            max_y = max_y.max(cy + ch);
+
+            for cand in 0..n {
+                if visited[cand] {
+                    continue;
+                }
+                let (ox, oy, ow, oh) = vectors[cand].rect_pt;
+                let h_overlap = ox <= cx + cw + MARGIN_PT && ox + ow + MARGIN_PT >= cx;
+                let v_overlap = oy <= cy + ch + MARGIN_PT && oy + oh + MARGIN_PT >= cy;
+                if h_overlap && v_overlap {
+                    visited[cand] = true;
+                    queue.push(cand);
+                }
+            }
+        }
+
+        if members.len() == 1 {
+            clusters.push(vectors[members[0]].clone());
+            continue;
+        }
+
+        // 平移无关组合指纹：按成员相对组件左上角的量化位置 + 成员指纹排序后哈希
+        let mut sigs: Vec<(i32, i32, [u8; 16])> = members
+            .iter()
+            .map(|&idx| {
+                let obj = &vectors[idx];
+                let rx = ((obj.rect_pt.0 - min_x) * 4.0).round() as i32;
+                let ry = ((obj.rect_pt.1 - min_y) * 4.0).round() as i32;
+                (rx, ry, obj.content_hash)
+            })
+            .collect();
+        sigs.sort_unstable();
+
+        let mut hasher = Sha256::new();
+        hasher.update(b"VCLUSTER");
+        hasher.update((sigs.len() as u32).to_le_bytes());
+        for (rx, ry, h) in sigs {
+            hasher.update(rx.to_le_bytes());
+            hasher.update(ry.to_le_bytes());
+            hasher.update(h);
+        }
+
+        let w = (max_x - min_x).max(0.5);
+        let h = (max_y - min_y).max(0.5);
+        clusters.push(PageGraphicObject {
+            kind: GraphicObjectKind::Vector,
+            rect_pt: (min_x, min_y, w, h),
+            norm: NormRect::new(min_x / render_w, min_y / render_h, w / render_w, h / render_h),
+            content_hash: digest_prefix16(hasher),
+            pixel_size: None,
+            color_rgb: vectors[members[0]].color_rgb,
+            rotation_deg: vectors[members[0]].rotation_deg,
+        });
+    }
+
+    clusters
 }
 
 /// 将指定 PDF 的单页光栅化为标准 `RgbaImage`（供像素级比对与 HTML 报告缩略图使用）。
@@ -538,7 +957,7 @@ pub fn render_pdf_page_rgba(
     let cache = RenderCache::new();
     let interpreter_settings = build_interpreter_settings();
     let render_settings = RenderSettings::default();
-    let clamped_scale = scale.clamp(0.4, 3.0);
+    let clamped_scale = scale.clamp(0.4, 4.0);
 
     let pixmap = hayro::render(
         page,

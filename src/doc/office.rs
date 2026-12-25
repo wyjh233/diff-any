@@ -476,6 +476,7 @@ pub fn build_tokens_and_lines_from_blocks(
                 byte_start: end,
                 byte_end: end,
             },
+            style: None,
         });
 
         for sub_line in block.text.lines() {

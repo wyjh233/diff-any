@@ -188,6 +188,7 @@ impl DiffAnyApp {
                 Some(ChangeKind::Insert) => palette.row_ins_bg,
                 Some(ChangeKind::Replace) => palette.row_rep_bg.opacity(0.45),
                 Some(ChangeKind::Moved) => palette.row_mov_bg,
+                Some(ChangeKind::LayoutShift) => palette.row_layout_bg,
             };
             let gutter_text = format!(
                 "{} / {}",
@@ -229,6 +230,7 @@ impl DiffAnyApp {
                     Some(ChangeKind::Insert) => palette.row_ins_bg,
                     Some(ChangeKind::Replace) => palette.row_rep_bg,
                     Some(ChangeKind::Moved) => palette.row_mov_bg,
+                    Some(ChangeKind::LayoutShift) => palette.row_layout_bg,
                 };
                 let cell_border = if is_selected {
                     cell.kind
@@ -263,7 +265,9 @@ impl DiffAnyApp {
                         .truncate()
                         .child(format!("+ {}", cell.right_val))
                         .into_any_element(),
-                    Some(ChangeKind::Replace) | Some(ChangeKind::Moved) => v_flex()
+                    Some(ChangeKind::Replace)
+                    | Some(ChangeKind::Moved)
+                    | Some(ChangeKind::LayoutShift) => v_flex()
                         .gap_0p5()
                         .child(
                             div()

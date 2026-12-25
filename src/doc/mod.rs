@@ -106,12 +106,23 @@ pub enum DocAnchor {
     },
 }
 
+/// PDF 等矢量文档的文字排版样式元数据（供高精度样式差异校对）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextStyleMeta {
+    pub font_name: String,
+    pub font_size: f32,
+    pub is_bold: bool,
+    pub is_italic: bool,
+    pub color_rgb: [u8; 3],
+}
+
 /// 统一最小可比对文本单元。
 #[derive(Debug, Clone)]
 pub struct DocToken {
     pub text: String,
     pub kind: TokenKind,
     pub anchor: DocAnchor,
+    pub style: Option<Arc<TextStyleMeta>>,
 }
 
 /// 文档来源格式。
@@ -172,12 +183,40 @@ impl DocFormat {
     }
 }
 
+/// PDF 页面内提取的图形对象类别（用于高精度微移/缩放/替换检测）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GraphicObjectKind {
+    /// 嵌入位图图片、公章、签名图或照片
+    Image,
+    /// 矢量路径、Logo、边框、分隔线或色块
+    Vector,
+}
+
+/// PDF 页面内单个可定位图形对象（包含精确 pt 浮点包围盒与稳定内容指纹）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PageGraphicObject {
+    pub kind: GraphicObjectKind,
+    /// 页面左上角坐标系下的精确浮点包围盒 `(x, y, w, h)`（单位 pt，1 pt = 0.3528 mm）
+    pub rect_pt: (f32, f32, f32, f32),
+    /// 归一化到 `[0.0, 1.0]` 的矩形，供 UI 高亮框叠加
+    pub norm: NormRect,
+    /// 跨 PDF 稳定的内容/几何指纹（图片 raw stream 摘要或矢量平移无关相对路径摘要）
+    pub content_hash: [u8; 16],
+    /// 位图原始像素尺寸 `(width, height)`
+    pub pixel_size: Option<(u32, u32)>,
+    /// 主色 RGB（供矢量/单色图形变化判断）
+    pub color_rgb: Option<[u8; 3]>,
+    /// 由变换矩阵估算的旋转角度（度）
+    pub rotation_deg: f32,
+}
+
 /// 单个视觉页面（PDF 页或图片页）。
 #[derive(Debug, Clone)]
 pub struct VisualPage {
     pub width_pt: f32,
     pub height_pt: f32,
     pub ocr_applied: bool,
+    pub objects: Vec<PageGraphicObject>,
 }
 
 /// 聚合后的文本行，用于通用逐字文本对比视图。

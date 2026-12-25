@@ -435,3 +435,300 @@ fn directory_batch_diff_session_and_all_exports_work() {
         "导出 PDF 首页字典应包含标准 /Annots 数组"
     );
 }
+
+/// 使用 lopdf 构造包含精确坐标文字、嵌入位图 XObject 与矢量图形的原生 PDF（单位 pt）。
+fn write_precision_test_pdf(
+    path: &std::path::Path,
+    text_lines: &[(&str, f32, f32, f32)], // (text, x_pt, pdf_y_from_bottom, font_size)
+    images: &[(&[u8], u32, u32, f32, f32, f32, f32)], // (rgb_bytes, pw, ph, x, pdf_y_bottom, w, h)
+    vectors: &[(f32, f32, f32, f32, f32, f32, f32)], // (x, pdf_y_bottom, w, h, r, g, b)
+) {
+    use lopdf::{Dictionary, Document, Object, Stream, dictionary};
+
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+    });
+
+    let mut xobjects = Dictionary::new();
+    let mut content = String::new();
+
+    for (idx, (rgb, pw, ph, x, y, w, h)) in images.iter().enumerate() {
+        let img_name = format!("Im{}", idx + 1);
+        let img_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => *pw as i64,
+                "Height" => *ph as i64,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+            },
+            rgb.to_vec(),
+        ));
+        xobjects.set(img_name.as_bytes(), Object::Reference(img_id));
+        content.push_str(&format!("q {w:.3} 0 0 {h:.3} {x:.3} {y:.3} cm /{img_name} Do Q\n"));
+    }
+
+    for &(x, y, w, h, r, g, b) in vectors {
+        content.push_str(&format!(
+            "q {r:.3} {g:.3} {b:.3} rg {x:.3} {y:.3} {w:.3} {h:.3} re f Q\n"
+        ));
+    }
+
+    for &(txt, x, y, size) in text_lines {
+        content.push_str(&format!(
+            "BT /F1 {size:.2} Tf 0 0 0 rg 1 0 0 1 {x:.3} {y:.3} Tm ({txt}) Tj ET\n"
+        ));
+    }
+
+    let content_id = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+    let mut res = dictionary! {
+        "Font" => dictionary! { "F1" => font_id },
+    };
+    if !xobjects.is_empty() {
+        res.set("XObject", Object::Dictionary(xobjects));
+    }
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+        "Resources" => res,
+        "Contents" => content_id,
+    });
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![page_id.into()],
+            "Count" => 1,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+    doc.save(path).expect("保存高精度测试 PDF 失败");
+}
+
+#[test]
+fn pdf_precision_layout_detects_micro_shifts_images_vectors_and_styles() {
+    use crate::diff::layout_diff::LayoutShiftTarget;
+    use crate::diff::visual::{PixelDiffOptions, compute_page_pixel_diff_with_options};
+    use crate::doc::pdf::render_pdf_page_rgba;
+
+    let tmp_dir = std::env::temp_dir().join("diff-any-precision-pdf-test");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let make_rgb = |r: u8, g: u8, b: u8, seed: u8| -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 * 16 * 3);
+        for y in 0..16u8 {
+            for x in 0..16u8 {
+                out.push(r.wrapping_add(x.wrapping_mul(seed)));
+                out.push(g.wrapping_add(y.wrapping_mul(seed)));
+                out.push(b);
+            }
+        }
+        out
+    };
+    let img_stamp = make_rgb(200, 30, 30, 3);
+    let img_chart = make_rgb(30, 150, 80, 5);
+    let img_old_logo = make_rgb(40, 80, 210, 2);
+    let img_new_logo = make_rgb(220, 140, 20, 7);
+
+    let left_pdf = tmp_dir.join("precision_left.pdf");
+    let right_pdf = tmp_dir.join("precision_right.pdf");
+
+    // 基准版 PDF（注意 PDF 坐标系 y 向上，故向下移 +dy 等价于 y_bottom 减小 dy）
+    write_precision_test_pdf(
+        &left_pdf,
+        &[
+            ("Anchor Line Unchanged", 72.0, 760.0, 12.0),
+            ("Micro Shift Text Line", 72.0, 720.0, 12.0),
+            ("Font Size Inspection", 72.0, 680.0, 12.0),
+        ],
+        &[
+            (&img_stamp, 16, 16, 80.0, 520.0, 64.0, 64.0),
+            (&img_chart, 16, 16, 220.0, 520.0, 80.0, 60.0),
+            (&img_old_logo, 16, 16, 380.0, 520.0, 70.0, 70.0),
+        ],
+        &[(80.0, 420.0, 140.0, 24.0, 0.15, 0.35, 0.85)],
+    );
+
+    // 校对版 PDF：
+    // - 第 2 行文字仅向右 +1.8pt、向下 +1.2pt
+    // - 第 3 行文字位置不变但字号从 12pt -> 10pt
+    // - 图 1 同图向右 +2.4pt、向上 -1.5pt（y_bottom + 1.5）
+    // - 图 2 同图原地加宽 +3.2pt
+    // - 图 3 同位置替换为完全不同的图片内容
+    // - 矢量蓝色横条向下微移 +2.0pt（y_bottom - 2.0）
+    write_precision_test_pdf(
+        &right_pdf,
+        &[
+            ("Anchor Line Unchanged", 72.0, 760.0, 12.0),
+            ("Micro Shift Text Line", 73.8, 718.8, 12.0),
+            ("Font Size Inspection", 72.0, 680.0, 10.0),
+        ],
+        &[
+            (&img_stamp, 16, 16, 82.4, 521.5, 64.0, 64.0),
+            (&img_chart, 16, 16, 220.0, 520.0, 83.2, 60.0),
+            (&img_new_logo, 16, 16, 380.0, 520.0, 70.0, 70.0),
+        ],
+        &[(80.0, 418.0, 140.0, 24.0, 0.15, 0.35, 0.85)],
+    );
+
+    let d_l = load_document(&left_pdf, LoadOptions::default()).expect("加载左高精度 PDF 失败");
+    let d_r = load_document(&right_pdf, LoadOptions::default()).expect("加载右高精度 PDF 失败");
+
+    // 1. 默认关闭高精度排版模式时，纯文字完全一致 -> 0 差异（不打扰日常校对）
+    let normal_report = compute_diff(&d_l, &d_r, &DiffOptions::default());
+    assert_eq!(normal_report.stats.total, 0, "关闭高精模式时纯文字一致应为 0 差异");
+
+    // 2. 开启高精度排版模式（阈值 0.5pt ≈ 0.18mm）
+    let mut prec_opts = DiffOptions::default();
+    prec_opts.precision_pdf_layout = true;
+    prec_opts.layout_tolerance_pt = 0.5;
+    prec_opts.detect_style_changes = true;
+
+    let report = compute_diff(&d_l, &d_r, &prec_opts);
+    assert!(
+        report.stats.layout_shifted >= 6,
+        "应检出文字微移、字号变化、图片微移、图片缩放、图片替换、矢量微移共 >=6 处，实际: {:#?}",
+        report.changes
+    );
+
+    let find_target = |t: LayoutShiftTarget| {
+        report
+            .changes
+            .iter()
+            .find(|c| c.layout_detail.as_ref().is_some_and(|d| d.target == t))
+    };
+
+    let text_shift = find_target(LayoutShiftTarget::TextPosition)
+        .expect("应精确检出第 2 行文字 1.8pt/1.2pt 微移");
+    let td = text_shift.layout_detail.as_ref().unwrap();
+    assert!((td.dx_pt - 1.8).abs() < 0.35, "文字 dx 应约 +1.8pt，实际 {}", td.dx_pt);
+    assert!((td.dy_pt - 1.2).abs() < 0.35, "文字 dy 应约 +1.2pt，实际 {}", td.dy_pt);
+    assert!(td.ghost_left_rect.is_some() && td.ghost_right_rect.is_some());
+
+    let style_change = find_target(LayoutShiftTarget::TextStyle)
+        .expect("应精确检出第 3 行字号 12pt -> 10pt 样式变化");
+    assert!(
+        style_change
+            .layout_detail
+            .as_ref()
+            .unwrap()
+            .style_summary
+            .as_deref()
+            .unwrap_or("")
+            .contains("字号"),
+        "样式变化摘要应包含字号信息: {:?}",
+        style_change.layout_detail
+    );
+
+    let img_moved = find_target(LayoutShiftTarget::ImageMoved)
+        .expect("应精确检出嵌入图片 +2.4pt / -1.5pt 微移");
+    let imd = img_moved.layout_detail.as_ref().unwrap();
+    assert!((imd.dx_pt - 2.4).abs() < 0.25, "图片 dx 应约 +2.4pt，实际 {}", imd.dx_pt);
+    assert!((imd.dy_pt - (-1.5)).abs() < 0.25, "图片 dy 应约 -1.5pt，实际 {}", imd.dy_pt);
+
+    let img_resized = find_target(LayoutShiftTarget::ImageResized)
+        .expect("应精确检出嵌入图片宽度拉伸 +3.2pt");
+    let ird = img_resized.layout_detail.as_ref().unwrap();
+    assert!((ird.dw_pt - 3.2).abs() < 0.25, "图片 dw 应约 +3.2pt，实际 {}", ird.dw_pt);
+
+    assert!(
+        find_target(LayoutShiftTarget::ImageReplaced).is_some(),
+        "应精确检出同位置图片内容被替换"
+    );
+
+    let vec_moved = find_target(LayoutShiftTarget::VectorMoved)
+        .expect("应精确检出蓝色矢量图形 +2.0pt 微移");
+    let vmd = vec_moved.layout_detail.as_ref().unwrap();
+    assert!((vmd.dy_pt - 2.0).abs() < 0.25, "矢量 dy 应约 +2.0pt，实际 {}", vmd.dy_pt);
+
+    // 3. 验证全格式导出完整携带高精度微移信息
+    let review = ReviewState::default();
+    let html = export_html_report(&d_l, &d_r, &report, &review, Lang::Zh);
+    assert!(html.contains("data-kind=\"layout\""));
+    let json = export_json_report(&d_l, &d_r, &report, &review).unwrap();
+    assert!(json.contains("layout_detail"));
+    assert!(json.contains("ImageMoved"));
+
+    // 4. 验证高精 216 DPI 严格像素模式（锁定绝对坐标）
+    let (l_bytes, r_bytes) = (
+        std::sync::Arc::new(std::fs::read(&left_pdf).unwrap()),
+        std::sync::Arc::new(std::fs::read(&right_pdf).unwrap()),
+    );
+    let l_rgba = render_pdf_page_rgba(l_bytes.clone(), None, 0, 3.0).unwrap();
+    let r_rgba = render_pdf_page_rgba(r_bytes, None, 0, 3.0).unwrap();
+
+    let strict_same =
+        compute_page_pixel_diff_with_options(0, &l_rgba, &l_rgba, PixelDiffOptions::strict_pdf());
+    assert_eq!(strict_same.changed_pixels, 0);
+    assert!(strict_same.regions.is_empty());
+
+    let strict_diff =
+        compute_page_pixel_diff_with_options(0, &l_rgba, &r_rgba, PixelDiffOptions::strict_pdf());
+    assert!(strict_diff.strict_precision);
+    assert!(!strict_diff.auto_aligned);
+    assert_eq!(strict_diff.alignment_shift, (0, 0));
+    assert!(strict_diff.changed_pixels > 500, "高精像素模式应清晰检出微移边缘像素");
+    assert!(
+        strict_diff.regions.len() >= 4,
+        "高精 4x4 细粒度聚类应检出多处独立微移视觉区域，实际 {}",
+        strict_diff.regions.len()
+    );
+}
+
+#[test]
+fn pdf_precision_layout_coalesces_bulk_flow_shifts() {
+    use crate::diff::layout_diff::LayoutShiftTarget;
+
+    let tmp_dir = std::env::temp_dir().join("diff-any-flow-shift-test");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let left_pdf = tmp_dir.join("flow_left.pdf");
+    let right_pdf = tmp_dir.join("flow_right.pdf");
+
+    let left_lines = [
+        ("Paragraph Line One", 72.0, 740.0, 12.0),
+        ("Paragraph Line Two", 72.0, 715.0, 12.0),
+        ("Paragraph Line Three", 72.0, 690.0, 12.0),
+        ("Paragraph Line Four", 72.0, 665.0, 12.0),
+        ("Paragraph Line Five", 72.0, 640.0, 12.0),
+        ("Paragraph Line Six", 72.0, 615.0, 12.0),
+        ("Paragraph Line Seven", 72.0, 590.0, 12.0),
+    ];
+    let right_lines: Vec<(&str, f32, f32, f32)> = left_lines
+        .iter()
+        .map(|&(t, x, y, s)| (t, x, y - 14.0, s))
+        .collect();
+
+    write_precision_test_pdf(&left_pdf, &left_lines, &[], &[]);
+    write_precision_test_pdf(&right_pdf, &right_lines, &[], &[]);
+
+    let d_l = load_document(&left_pdf, LoadOptions::default()).unwrap();
+    let d_r = load_document(&right_pdf, LoadOptions::default()).unwrap();
+
+    let mut opts = DiffOptions::default();
+    opts.precision_pdf_layout = true;
+    opts.layout_tolerance_pt = 0.8;
+    let report = compute_diff(&d_l, &d_r, &opts);
+
+    assert_eq!(
+        report.stats.layout_shifted, 1,
+        "7 行同向量整体下移 14pt 应智能聚类折叠为 1 条联动平移，实际: {:#?}",
+        report.changes
+    );
+    let d = report.changes[0].layout_detail.as_ref().unwrap();
+    assert_eq!(d.target, LayoutShiftTarget::GroupFlowShift);
+    assert_eq!(d.grouped_count, 7);
+    assert!((d.dy_pt - 14.0).abs() < 0.35, "整体平移 dy 应约 +14pt，实际 {}", d.dy_pt);
+}

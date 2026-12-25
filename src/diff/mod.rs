@@ -1,4 +1,5 @@
 pub mod dir;
+pub mod layout_diff;
 pub mod table;
 pub mod visual;
 
@@ -12,7 +13,16 @@ use similar::{Algorithm, ChangeTag, DiffOp, TextDiff, capture_diff_slices};
 use crate::doc::tokenize::is_punctuation_or_symbol;
 use crate::doc::{DocAnchor, DocToken, LoadedDocument, NormRect, TokenKind};
 
+use self::layout_diff::{LayoutShiftDetail, append_pdf_layout_precision_diffs};
 use self::table::{TableDiffData, TableTarget, compute_table_diff};
+
+fn default_layout_tolerance_pt() -> f32 {
+    0.8
+}
+
+fn default_true() -> bool {
+    true
+}
 
 /// 现代化文档与表格差异校对选项。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -42,6 +52,15 @@ pub struct DiffOptions {
     pub table_compare_formulas: bool,
     /// 电子表格模式：指定 0 基主键列号（如第 A 列 `Some(0)`）按主键精准匹配行
     pub table_key_column: Option<usize>,
+    /// 开启 PDF 高精度排版与图形微移校对（检测文字/图片/矢量微小位移、缩放与样式微变）
+    #[serde(default)]
+    pub precision_pdf_layout: bool,
+    /// 高精度微移容差阈值（单位 pt，1 pt ≈ 0.3528 mm，默认 0.8 pt）
+    #[serde(default = "default_layout_tolerance_pt")]
+    pub layout_tolerance_pt: f32,
+    /// 高精度模式下同时检出字体、字号、加粗/斜体与文字颜色微变
+    #[serde(default = "default_true")]
+    pub detect_style_changes: bool,
 }
 
 impl Default for DiffOptions {
@@ -61,6 +80,9 @@ impl Default for DiffOptions {
             right_page_range: None,
             table_compare_formulas: false,
             table_key_column: None,
+            precision_pdf_layout: false,
+            layout_tolerance_pt: default_layout_tolerance_pt(),
+            detect_style_changes: true,
         }
     }
 }
@@ -72,6 +94,7 @@ pub enum ChangeKind {
     Insert,
     Delete,
     Moved,
+    LayoutShift,
 }
 
 impl ChangeKind {
@@ -81,6 +104,7 @@ impl ChangeKind {
             ChangeKind::Insert => "新增",
             ChangeKind::Delete => "删除",
             ChangeKind::Moved => "移动",
+            ChangeKind::LayoutShift => "微移",
         }
     }
 
@@ -90,6 +114,7 @@ impl ChangeKind {
             ChangeKind::Insert => "Inserted",
             ChangeKind::Delete => "Deleted",
             ChangeKind::Moved => "Moved",
+            ChangeKind::LayoutShift => "Layout",
         }
     }
 }
@@ -155,6 +180,8 @@ pub struct DiffChange {
     pub table_target: Option<TableTarget>,
     pub risks: Vec<RiskTag>,
     pub moved_similarity: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout_detail: Option<LayoutShiftDetail>,
 }
 
 impl DiffChange {
@@ -196,6 +223,8 @@ pub struct DiffStats {
     pub inserted: usize,
     pub deleted: usize,
     pub moved: usize,
+    #[serde(default)]
+    pub layout_shifted: usize,
     pub high_risk: usize,
 }
 
@@ -496,6 +525,7 @@ pub fn compute_diff(
             ChangeKind::Insert => stats.inserted += 1,
             ChangeKind::Delete => stats.deleted += 1,
             ChangeKind::Moved => stats.moved += 1,
+            ChangeKind::LayoutShift => stats.layout_shifted += 1,
         }
         stats.total += 1;
 
@@ -580,7 +610,26 @@ pub fn compute_diff(
             table_target: None,
             risks,
             moved_similarity: op.moved_similarity,
+            layout_detail: None,
         });
+    }
+
+    if options.precision_pdf_layout {
+        let left_tok_refs: Vec<&DocToken> = left_tokens.iter().map(|t| t.token).collect();
+        let right_tok_refs: Vec<&DocToken> = right_tokens.iter().map(|t| t.token).collect();
+        let layout_added = append_pdf_layout_precision_diffs(
+            left,
+            right,
+            &left_tok_refs,
+            &right_tok_refs,
+            &raw_ops,
+            options,
+            &mut changes,
+            &mut left_page_highlights,
+            &mut right_page_highlights,
+        );
+        stats.layout_shifted += layout_added;
+        stats.total += layout_added;
     }
 
     let text_rows = build_aligned_text_rows(left, right, options, &changes);

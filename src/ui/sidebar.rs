@@ -129,6 +129,17 @@ impl DiffAnyApp {
                                 palette.moved_border,
                                 secondary,
                             ))
+                            .when(
+                                stats.layout_shifted > 0 || self.diff_options.precision_pdf_layout,
+                                |row| {
+                                    row.child(stat_pill(
+                                        lang.pick("偏", "Lay"),
+                                        stats.layout_shifted,
+                                        palette.layout_border,
+                                        secondary,
+                                    ))
+                                },
+                            )
                             .child(stat_pill(
                                 lang.pick("敏", "Risk"),
                                 stats.high_risk,
@@ -156,6 +167,16 @@ impl DiffAnyApp {
                             .child(self.filter_chip(lang.pick("新增", "Ins"), DiffFilter::Insert, cx))
                             .child(self.filter_chip(lang.pick("删除", "Del"), DiffFilter::Delete, cx))
                             .child(self.filter_chip(lang.pick("移动", "Mov"), DiffFilter::Moved, cx))
+                            .when(
+                                stats.layout_shifted > 0 || self.diff_options.precision_pdf_layout,
+                                |row| {
+                                    row.child(self.filter_chip(
+                                        lang.pick("排版微移", "Layout"),
+                                        DiffFilter::LayoutShift,
+                                        cx,
+                                    ))
+                                },
+                            )
                             .child(self.filter_chip(
                                 lang.pick("待核对", "Pending"),
                                 DiffFilter::Unreviewed,
@@ -312,11 +333,17 @@ impl DiffAnyApp {
             theme.border
         };
 
-        let kind_text = match (lang, change.kind, change.moved_similarity) {
-            (Lang::Zh, ChangeKind::Moved, Some(sim)) => format!("移动 {:.0}%", sim * 100.0),
-            (Lang::En, ChangeKind::Moved, Some(sim)) => format!("Moved {:.0}%", sim * 100.0),
-            (Lang::Zh, k, _) => k.label().to_string(),
-            (Lang::En, k, _) => k.label_en().to_string(),
+        let kind_text = match (lang, change.kind, change.moved_similarity, &change.layout_detail) {
+            (Lang::Zh, ChangeKind::Moved, Some(sim), _) => format!("移动 {:.0}%", sim * 100.0),
+            (Lang::En, ChangeKind::Moved, Some(sim), _) => format!("Moved {:.0}%", sim * 100.0),
+            (Lang::Zh, ChangeKind::LayoutShift, _, Some(detail)) => {
+                detail.target.label_zh().to_string()
+            }
+            (Lang::En, ChangeKind::LayoutShift, _, Some(detail)) => {
+                detail.target.label_en().to_string()
+            }
+            (Lang::Zh, k, _, _) => k.label().to_string(),
+            (Lang::En, k, _, _) => k.label_en().to_string(),
         };
 
         let copy_payload = if change.old_text.is_empty() {
@@ -448,32 +475,67 @@ impl DiffAnyApp {
                             ),
                     ),
             )
-            .when(!change.old_text.is_empty(), |card| {
-                card.child(
-                    div()
-                        .w_full()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(5.))
-                        .bg(palette.text_del_bg)
-                        .text_xs()
-                        .text_color(palette.text_del_fg)
-                        .child(format!("- {}", preview_text(&change.old_text, 80))),
-                )
+            .when(change.kind == ChangeKind::LayoutShift, |card| {
+                card.when(!change.old_text.is_empty(), |c| {
+                    c.child(
+                        div()
+                            .w_full()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(5.))
+                            .bg(theme.secondary)
+                            .text_xs()
+                            .text_color(theme.foreground)
+                            .child(preview_text(&change.old_text, 80)),
+                    )
+                })
+                .when(!change.new_text.is_empty(), |c| {
+                    c.child(
+                        div()
+                            .w_full()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(5.))
+                            .bg(palette.text_layout_bg)
+                            .text_xs()
+                            .font_medium()
+                            .text_color(palette.text_layout_fg)
+                            .child(preview_text(&change.new_text, 96)),
+                    )
+                })
             })
-            .when(!change.new_text.is_empty(), |card| {
-                card.child(
-                    div()
-                        .w_full()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(5.))
-                        .bg(palette.text_ins_bg)
-                        .text_xs()
-                        .text_color(palette.text_ins_fg)
-                        .child(format!("+ {}", preview_text(&change.new_text, 80))),
-                )
-            })
+            .when(
+                change.kind != ChangeKind::LayoutShift && !change.old_text.is_empty(),
+                |card| {
+                    card.child(
+                        div()
+                            .w_full()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(5.))
+                            .bg(palette.text_del_bg)
+                            .text_xs()
+                            .text_color(palette.text_del_fg)
+                            .child(format!("- {}", preview_text(&change.old_text, 80))),
+                    )
+                },
+            )
+            .when(
+                change.kind != ChangeKind::LayoutShift && !change.new_text.is_empty(),
+                |card| {
+                    card.child(
+                        div()
+                            .w_full()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(5.))
+                            .bg(palette.text_ins_bg)
+                            .text_xs()
+                            .text_color(palette.text_ins_fg)
+                            .child(format!("+ {}", preview_text(&change.new_text, 80))),
+                    )
+                },
+            )
             .when(!note_preview.is_empty(), |card| {
                 card.child(
                     div()
@@ -490,7 +552,8 @@ impl DiffAnyApp {
                 )
             })
             .when(
-                !change.context_before.is_empty() || !change.context_after.is_empty(),
+                change.kind != ChangeKind::LayoutShift
+                    && (!change.context_before.is_empty() || !change.context_after.is_empty()),
                 |card| {
                     let ctx = if change.context_after.is_empty() {
                         change.context_before
@@ -503,6 +566,7 @@ impl DiffAnyApp {
                                 ChangeKind::Delete => "-",
                                 ChangeKind::Moved => "↕",
                                 ChangeKind::Replace => "⇄",
+                                ChangeKind::LayoutShift => "⤢",
                             },
                             change.context_after
                         )

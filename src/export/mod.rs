@@ -121,7 +121,7 @@ pub fn export_markdown_report(
         lang.pick("字符", "chars"),
     ));
     md.push_str(&format!(
-        "- {}：**{}**（{} {} / {} {} / {} {} / {} {} / {} {}，{} {}/{}），{} {} ms\n\n",
+        "- {}：**{}**（{} {} / {} {} / {} {} / {} {} / {} {} / {} {}，{} {}/{}），{} {} ms\n\n",
         lang.pick("差异统计", "Summary"),
         report.stats.total,
         lang.pick("修改", "Modified"),
@@ -132,6 +132,8 @@ pub fn export_markdown_report(
         report.stats.deleted,
         lang.pick("移动", "Moved"),
         report.stats.moved,
+        lang.pick("微移", "Layout"),
+        report.stats.layout_shifted,
         lang.pick("高敏感", "High-Risk"),
         report.stats.high_risk,
         lang.pick("已核对", "Reviewed"),
@@ -161,9 +163,11 @@ pub fn export_markdown_report(
             Lang::Zh => dec.label_zh(),
             Lang::En => dec.label_en(),
         };
-        let kind_label = match lang {
-            Lang::Zh => c.kind.label(),
-            Lang::En => c.kind.label_en(),
+        let kind_label = match (lang, c.kind, &c.layout_detail) {
+            (Lang::Zh, ChangeKind::LayoutShift, Some(d)) => d.target.label_zh(),
+            (Lang::En, ChangeKind::LayoutShift, Some(d)) => d.target.label_en(),
+            (Lang::Zh, k, _) => k.label(),
+            (Lang::En, k, _) => k.label_en(),
         };
         let risk_str = if c.risks.is_empty() {
             "—".to_string()
@@ -274,10 +278,13 @@ pub fn export_html_report(
             ChangeKind::Insert => "insert",
             ChangeKind::Delete => "delete",
             ChangeKind::Moved => "moved",
+            ChangeKind::LayoutShift => "layout",
         };
-        let kind_label = match lang {
-            Lang::Zh => c.kind.label(),
-            Lang::En => c.kind.label_en(),
+        let kind_label = match (lang, c.kind, &c.layout_detail) {
+            (Lang::Zh, ChangeKind::LayoutShift, Some(d)) => d.target.label_zh(),
+            (Lang::En, ChangeKind::LayoutShift, Some(d)) => d.target.label_en(),
+            (Lang::Zh, k, _) => k.label(),
+            (Lang::En, k, _) => k.label_en(),
         };
         let dec_label = match lang {
             Lang::Zh => dec.label_zh(),
@@ -346,13 +353,13 @@ pub fn export_html_report(
 <style>
 :root {{
   --bg:#f8fafc; --card:#ffffff; --fg:#0f172a; --muted:#64748b; --border:#e2e8f0;
-  --rep:#d97706; --ins:#059669; --del:#dc2626; --mov:#2563eb; --risk:#b91c1c;
-  --rep-bg:#fef3c7; --ins-bg:#d1fae5; --del-bg:#fee2e2; --mov-bg:#dbeafe;
+  --rep:#d97706; --ins:#059669; --del:#dc2626; --mov:#2563eb; --lay:#7c3aed; --risk:#b91c1c;
+  --rep-bg:#fef3c7; --ins-bg:#d1fae5; --del-bg:#fee2e2; --mov-bg:#dbeafe; --lay-bg:#ede9fe;
 }}
 @media (prefers-color-scheme: dark) {{
   :root {{
     --bg:#0b1120; --card:#111827; --fg:#f1f5f9; --muted:#94a3b8; --border:#1f2937;
-    --rep-bg:rgba(217,119,6,.22); --ins-bg:rgba(5,150,105,.22); --del-bg:rgba(220,38,38,.22); --mov-bg:rgba(37,99,235,.22);
+    --rep-bg:rgba(217,119,6,.22); --ins-bg:rgba(5,150,105,.22); --del-bg:rgba(220,38,38,.22); --mov-bg:rgba(37,99,235,.22); --lay-bg:rgba(124,58,237,.24);
   }}
 }}
 * {{ box-sizing: border-box; }}
@@ -382,6 +389,7 @@ pre {{ margin:0; white-space:pre-wrap; word-break:break-word; font-family:inheri
 .badge.insert {{ background:var(--ins-bg); color:var(--ins); }}
 .badge.delete {{ background:var(--del-bg); color:var(--del); }}
 .badge.moved {{ background:var(--mov-bg); color:var(--mov); }}
+.badge.layout {{ background:var(--lay-bg); color:var(--lay); }}
 .badge.risk {{ background:#fee2e2; color:var(--risk); margin-left:4px; }}
 .dec-pill {{ font-size:11px; color:var(--muted); margin-top:4px; }}
 .note-box {{ margin-top:6px; padding:6px 8px; border-left:3px solid #2563eb; background:var(--bg); border-radius:4px; font-size:12px; }}
@@ -412,6 +420,7 @@ pre {{ margin:0; white-space:pre-wrap; word-break:break-word; font-family:inheri
       <div class="stat" style="color:var(--ins)">{lbl_ins}<b>{}</b></div>
       <div class="stat" style="color:var(--del)">{lbl_del}<b>{}</b></div>
       <div class="stat" style="color:var(--mov)">{lbl_mov}<b>{}</b></div>
+      <div class="stat" style="color:var(--lay)">{lbl_lay}<b>{}</b></div>
       <div class="stat" style="color:var(--risk)">{lbl_risk}<b>{}</b></div>
       <div class="stat">{lbl_rev}<b id="rev-count">{}</b> / {}</div>
     </div>
@@ -425,6 +434,7 @@ pre {{ margin:0; white-space:pre-wrap; word-break:break-word; font-family:inheri
         <button class="btn" data-filter="insert">{lbl_ins}</button>
         <button class="btn" data-filter="delete">{lbl_del}</button>
         <button class="btn" data-filter="moved">{lbl_mov}</button>
+        <button class="btn" data-filter="layout">{lbl_lay}</button>
         <button class="btn" data-filter="risk">{lbl_risk}</button>
         <button class="btn" data-filter="unreviewed">{f_unrev}</button>
       </div>
@@ -485,6 +495,7 @@ apply();
         report.stats.inserted,
         report.stats.deleted,
         report.stats.moved,
+        report.stats.layout_shifted,
         report.stats.high_risk,
         review.reviewed_count(),
         report.stats.total,
@@ -502,6 +513,7 @@ apply();
         lbl_ins = lang.pick("新增", "Inserted"),
         lbl_del = lang.pick("删除", "Deleted"),
         lbl_mov = lang.pick("移动", "Moved"),
+        lbl_lay = lang.pick("微移", "Layout"),
         lbl_risk = lang.pick("高敏感", "High-Risk"),
         lbl_rev = lang.pick("已核对", "Reviewed"),
         f_all = lang.pick("全部", "All"),
@@ -564,6 +576,7 @@ pub fn export_annotated_pdf(
                 ChangeKind::Insert => vec![Object::Real(0.18), Object::Real(0.76), Object::Real(0.49)],
                 ChangeKind::Delete => vec![Object::Real(0.92), Object::Real(0.28), Object::Real(0.28)],
                 ChangeKind::Moved => vec![Object::Real(0.24), Object::Real(0.52), Object::Real(0.96)],
+                ChangeKind::LayoutShift => vec![Object::Real(0.56), Object::Real(0.32), Object::Real(0.94)],
             };
 
             let note_text = build_pdf_annot_contents(hbox.change_id, report, review);
@@ -815,6 +828,7 @@ fn build_svg_overlay_rects(boxes: &[crate::diff::HighlightBox]) -> String {
             ChangeKind::Insert => ("rgba(16,185,129,0.30)", "#059669"),
             ChangeKind::Delete => ("rgba(239,68,68,0.30)", "#dc2626"),
             ChangeKind::Moved => ("rgba(59,130,246,0.30)", "#2563eb"),
+            ChangeKind::LayoutShift => ("rgba(124,58,237,0.28)", "#7c3aed"),
         };
         out.push_str(&format!(
             r#"<rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="3" fill="{fill}" stroke="{stroke}" stroke-width="2" />"#,

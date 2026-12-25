@@ -403,6 +403,7 @@ fn build_block_styled_text(
             ChangeKind::Insert => (palette.text_ins_bg, palette.text_ins_fg),
             ChangeKind::Delete => (palette.text_del_bg, palette.text_del_fg),
             ChangeKind::Moved => (palette.text_mov_bg, palette.text_mov_fg),
+            ChangeKind::LayoutShift => (palette.text_layout_bg, palette.text_layout_fg),
         };
         if is_selected {
             bg_col = bg_col.opacity(0.62);

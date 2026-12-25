@@ -27,7 +27,9 @@ use gpui_kit::*;
 use crate::cli::parse_page_range;
 use crate::clipboard::{ClipboardContent, read_clipboard_content, write_clipboard_text};
 use crate::diff::dir::{DirDiffReport, compare_directories};
-use crate::diff::visual::{PagePixelDiff, PixelViewMode, compute_page_pixel_diff};
+use crate::diff::visual::{
+    PagePixelDiff, PixelDiffOptions, PixelViewMode, compute_page_pixel_diff_with_options,
+};
 use crate::diff::{ChangeKind, DiffOptions, DiffReport, compute_diff};
 use crate::doc::image_doc::rgba_from_render_image;
 use crate::doc::pdf::{render_pdf_page_rgba, render_pdf_page_subset};
@@ -101,6 +103,7 @@ pub enum DiffFilter {
     Insert,
     Delete,
     Moved,
+    LayoutShift,
     Unreviewed,
     Rejected,
 }
@@ -143,6 +146,9 @@ pub struct DiffPalette {
     pub moved_fill: Hsla,
     pub moved_fill_active: Hsla,
     pub moved_border: Hsla,
+    pub layout_fill: Hsla,
+    pub layout_fill_active: Hsla,
+    pub layout_border: Hsla,
     pub risk_color: Hsla,
     pub text_del_bg: Hsla,
     pub text_del_fg: Hsla,
@@ -152,10 +158,13 @@ pub struct DiffPalette {
     pub text_rep_fg: Hsla,
     pub text_mov_bg: Hsla,
     pub text_mov_fg: Hsla,
+    pub text_layout_bg: Hsla,
+    pub text_layout_fg: Hsla,
     pub row_del_bg: Hsla,
     pub row_ins_bg: Hsla,
     pub row_rep_bg: Hsla,
     pub row_mov_bg: Hsla,
+    pub row_layout_bg: Hsla,
 }
 
 impl DiffPalette {
@@ -174,6 +183,9 @@ impl DiffPalette {
                 moved_fill: hsla(217.0 / 360.0, 0.88, 0.58, 0.24),
                 moved_fill_active: hsla(217.0 / 360.0, 0.92, 0.58, 0.44),
                 moved_border: hsla(217.0 / 360.0, 0.90, 0.62, 0.95),
+                layout_fill: hsla(272.0 / 360.0, 0.86, 0.62, 0.22),
+                layout_fill_active: hsla(272.0 / 360.0, 0.92, 0.62, 0.42),
+                layout_border: hsla(272.0 / 360.0, 0.90, 0.66, 0.95),
                 risk_color: hsla(350.0 / 360.0, 0.88, 0.60, 1.0),
                 text_del_bg: hsla(0.0, 0.72, 0.42, 0.38),
                 text_del_fg: hsla(0.0, 0.95, 0.84, 1.0),
@@ -183,10 +195,13 @@ impl DiffPalette {
                 text_rep_fg: hsla(40.0 / 360.0, 0.95, 0.84, 1.0),
                 text_mov_bg: hsla(217.0 / 360.0, 0.78, 0.46, 0.36),
                 text_mov_fg: hsla(213.0 / 360.0, 0.94, 0.84, 1.0),
+                text_layout_bg: hsla(272.0 / 360.0, 0.72, 0.48, 0.34),
+                text_layout_fg: hsla(272.0 / 360.0, 0.95, 0.88, 1.0),
                 row_del_bg: hsla(0.0, 0.55, 0.30, 0.18),
                 row_ins_bg: hsla(152.0 / 360.0, 0.55, 0.28, 0.18),
                 row_rep_bg: hsla(38.0 / 360.0, 0.62, 0.34, 0.18),
                 row_mov_bg: hsla(217.0 / 360.0, 0.62, 0.36, 0.18),
+                row_layout_bg: hsla(272.0 / 360.0, 0.60, 0.38, 0.18),
             }
         } else {
             Self {
@@ -202,6 +217,9 @@ impl DiffPalette {
                 moved_fill: hsla(217.0 / 360.0, 0.88, 0.56, 0.22),
                 moved_fill_active: hsla(217.0 / 360.0, 0.90, 0.54, 0.40),
                 moved_border: hsla(220.0 / 360.0, 0.86, 0.48, 0.92),
+                layout_fill: hsla(272.0 / 360.0, 0.84, 0.56, 0.20),
+                layout_fill_active: hsla(272.0 / 360.0, 0.90, 0.54, 0.38),
+                layout_border: hsla(272.0 / 360.0, 0.82, 0.46, 0.94),
                 risk_color: hsla(350.0 / 360.0, 0.82, 0.44, 1.0),
                 text_del_bg: hsla(0.0, 0.88, 0.62, 0.28),
                 text_del_fg: hsla(0.0, 0.72, 0.34, 1.0),
@@ -211,10 +229,13 @@ impl DiffPalette {
                 text_rep_fg: hsla(28.0 / 360.0, 0.82, 0.28, 1.0),
                 text_mov_bg: hsla(217.0 / 360.0, 0.88, 0.60, 0.24),
                 text_mov_fg: hsla(222.0 / 360.0, 0.76, 0.34, 1.0),
+                text_layout_bg: hsla(272.0 / 360.0, 0.84, 0.62, 0.22),
+                text_layout_fg: hsla(272.0 / 360.0, 0.76, 0.32, 1.0),
                 row_del_bg: hsla(0.0, 0.85, 0.95, 0.78),
                 row_ins_bg: hsla(150.0 / 360.0, 0.75, 0.94, 0.78),
                 row_rep_bg: hsla(42.0 / 360.0, 0.92, 0.93, 0.78),
                 row_mov_bg: hsla(217.0 / 360.0, 0.88, 0.94, 0.82),
+                row_layout_bg: hsla(272.0 / 360.0, 0.84, 0.95, 0.82),
             }
         }
     }
@@ -237,6 +258,10 @@ impl DiffPalette {
                 if active { self.moved_fill_active } else { self.moved_fill },
                 self.moved_border,
             ),
+            ChangeKind::LayoutShift => (
+                if active { self.layout_fill_active } else { self.layout_fill },
+                self.layout_border,
+            ),
         }
     }
 
@@ -246,6 +271,7 @@ impl DiffPalette {
             ChangeKind::Insert => self.insert_border,
             ChangeKind::Delete => self.delete_border,
             ChangeKind::Moved => self.moved_border,
+            ChangeKind::LayoutShift => self.layout_border,
         }
     }
 }
@@ -273,6 +299,7 @@ pub struct DiffAnyApp {
     pub ocr_status: OcrStatus,
     pub view_mode: ViewMode,
     pub pixel_view_mode: PixelViewMode,
+    pub pixel_diff_options: PixelDiffOptions,
     pub pixel_diffs: HashMap<usize, PagePixelDiff>,
     pub pixel_computing: bool,
     pub curtain_split_pct: f32,
@@ -436,6 +463,7 @@ impl DiffAnyApp {
             ocr_status,
             view_mode: ViewMode::SmartCompare,
             pixel_view_mode: PixelViewMode::RedBlueOverlay,
+            pixel_diff_options: PixelDiffOptions::standard(),
             pixel_diffs: HashMap::new(),
             pixel_computing: false,
             curtain_split_pct: 0.5,
@@ -1094,9 +1122,19 @@ impl DiffAnyApp {
             {
                 self.active_sheet_idx = first_sheet;
             }
+            let layout_zh = if report.stats.layout_shifted > 0 {
+                format!(" / 微移 {}", report.stats.layout_shifted)
+            } else {
+                String::new()
+            };
+            let layout_en = if report.stats.layout_shifted > 0 {
+                format!(" / Layout {}", report.stats.layout_shifted)
+            } else {
+                String::new()
+            };
             self.status_message = Some(self.lang.pick_owned(
                 format!(
-                    "比对完成（{} ↔ {}）：共 {} 处（改 {} / 增 {} / 删 {} / 移 {} / 高敏感 {}），{} ms",
+                    "比对完成（{} ↔ {}）：共 {} 处（改 {} / 增 {} / 删 {} / 移 {}{} / 高敏感 {}），{} ms",
                     left.format_badge(),
                     right.format_badge(),
                     report.stats.total,
@@ -1104,11 +1142,12 @@ impl DiffAnyApp {
                     report.stats.inserted,
                     report.stats.deleted,
                     report.stats.moved,
+                    layout_zh,
                     report.stats.high_risk,
                     report.elapsed_ms
                 ),
                 format!(
-                    "Done ({} ↔ {}): {} diffs (Mod {} / Ins {} / Del {} / Mov {} / Risk {}), {} ms",
+                    "Done ({} ↔ {}): {} diffs (Mod {} / Ins {} / Del {} / Mov {}{} / Risk {}), {} ms",
                     left.format_badge(),
                     right.format_badge(),
                     report.stats.total,
@@ -1116,6 +1155,7 @@ impl DiffAnyApp {
                     report.stats.inserted,
                     report.stats.deleted,
                     report.stats.moved,
+                    layout_en,
                     report.stats.high_risk,
                     report.elapsed_ms
                 ),
@@ -1262,16 +1302,18 @@ impl DiffAnyApp {
         }
 
         self.pixel_computing = true;
+        let pixel_opts = self.pixel_diff_options;
+        let pdf_scale = if pixel_opts.strict_precision { 3.0 } else { 1.5 };
         let bg = cx.background_executor().clone();
         cx.spawn_in(window, async move |this, cx| {
             let computed = bg
                 .spawn(async move {
                     let mut out = Vec::with_capacity(missing.len());
                     for idx in missing {
-                        let l_rgba = extract_doc_page_rgba(&left_doc, idx);
-                        let r_rgba = extract_doc_page_rgba(&right_doc, idx);
+                        let l_rgba = extract_doc_page_rgba(&left_doc, idx, pdf_scale);
+                        let r_rgba = extract_doc_page_rgba(&right_doc, idx, pdf_scale);
                         if let (Some(l), Some(r)) = (l_rgba, r_rgba) {
-                            out.push(compute_page_pixel_diff(idx, &l, &r));
+                            out.push(compute_page_pixel_diff_with_options(idx, &l, &r, pixel_opts));
                         }
                     }
                     out
@@ -1280,8 +1322,13 @@ impl DiffAnyApp {
 
             let _ = this.update(cx, |app, cx| {
                 app.pixel_computing = false;
-                for item in computed {
-                    app.pixel_diffs.insert(item.page_index, item);
+                // 若计算期间用户切换了像素精度参数，则放弃过期批次并按最新参数重新触发
+                if app.pixel_diff_options == pixel_opts {
+                    for item in computed {
+                        app.pixel_diffs.insert(item.page_index, item);
+                    }
+                } else {
+                    app.pixel_diffs.clear();
                 }
                 cx.notify();
             });
@@ -1304,6 +1351,7 @@ impl DiffAnyApp {
                 DiffFilter::Insert => c.kind == ChangeKind::Insert,
                 DiffFilter::Delete => c.kind == ChangeKind::Delete,
                 DiffFilter::Moved => c.kind == ChangeKind::Moved,
+                DiffFilter::LayoutShift => c.kind == ChangeKind::LayoutShift,
                 DiffFilter::Unreviewed => !self.review.is_reviewed(c.id),
                 DiffFilter::Rejected => self.review.decision(c.id) == ReviewDecision::Rejected,
             })
@@ -2686,21 +2734,41 @@ impl DiffAnyApp {
                             })
                             .child(self.ocr_status.localized_detail(lang)),
                     )
+                    .when(self.diff_options.precision_pdf_layout, |bar| {
+                        bar.child(
+                            div()
+                                .px_1p5()
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(palette.layout_border.opacity(0.16))
+                                .text_color(palette.layout_border)
+                                .font_medium()
+                                .child(lang.pick_owned(
+                                    format!("高精排版 {:.1}pt", self.diff_options.layout_tolerance_pt),
+                                    format!("Precision {:.1}pt", self.diff_options.layout_tolerance_pt),
+                                )),
+                        )
+                    })
                     .child(legend_dot(lang.pick("修改", "Mod"), palette.replace_border))
                     .child(legend_dot(lang.pick("新增", "Ins"), palette.insert_border))
                     .child(legend_dot(lang.pick("删除", "Del"), palette.delete_border))
-                    .child(legend_dot(lang.pick("移动", "Mov"), palette.moved_border)),
+                    .child(legend_dot(lang.pick("移动", "Mov"), palette.moved_border))
+                    .child(legend_dot(lang.pick("微移", "Layout"), palette.layout_border)),
             )
     }
 }
 
-fn extract_doc_page_rgba(doc: &LoadedDocument, page_idx: usize) -> Option<image::RgbaImage> {
+fn extract_doc_page_rgba(
+    doc: &LoadedDocument,
+    page_idx: usize,
+    pdf_scale: f32,
+) -> Option<image::RgbaImage> {
     match &doc.payload {
         DocPayload::Pdf {
             raw_bytes,
             password,
             ..
-        } => render_pdf_page_rgba(raw_bytes.clone(), password.as_deref(), page_idx, 1.5).ok(),
+        } => render_pdf_page_rgba(raw_bytes.clone(), password.as_deref(), page_idx, pdf_scale).ok(),
         DocPayload::Images { rendered, .. } => {
             rendered.get(page_idx).and_then(|r| rgba_from_render_image(&r.image))
         }

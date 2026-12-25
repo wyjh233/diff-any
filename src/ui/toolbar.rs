@@ -290,6 +290,35 @@ impl DiffAnyApp {
                                 tabs.child(Tab::new().label(lang.pick("像素画面", "Pixel")))
                             }),
                     )
+                    .when(both_visual && has_any_pdf, |bar| {
+                        let active = self.diff_options.precision_pdf_layout;
+                        bar.child(
+                            Button::new("precision-pdf-toggle-btn")
+                                .outline()
+                                .small()
+                                .toggled(active)
+                                .label(lang.pick("高精排版", "Precision"))
+                                .tooltip(lang.pick(
+                                    "PDF 高精度排版校对：检测文字/图片/矢量微小挪动、缩放与字体字号样式变化（默认容差 0.8pt ≈ 0.28mm）",
+                                    "PDF Precision Layout Diff: detect subtle text/image/vector shifts, resizes & font/style changes",
+                                ))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let next = !this.diff_options.precision_pdf_layout;
+                                    this.diff_options.precision_pdf_layout = next;
+                                    // 同步像素比对模式：开启高精排版时自动切入 216 DPI 绝对坐标严格模式
+                                    if next && !this.pixel_diff_options.strict_precision {
+                                        this.pixel_diff_options =
+                                            crate::diff::visual::PixelDiffOptions::strict_pdf();
+                                        this.pixel_diffs.clear();
+                                        if this.view_mode == ViewMode::PixelDiff {
+                                            this.ensure_pixel_diffs_computed(window, cx);
+                                        }
+                                    }
+                                    this.recompute_diff();
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .child(
                         h_flex()
                             .gap_1()
@@ -426,6 +455,9 @@ impl DiffAnyApp {
                                 let e_ts = entity.clone();
                                 let e_pgnum = entity.clone();
                                 let e_move = entity.clone();
+                                let e_prec = entity.clone();
+                                let e_style = entity.clone();
+                                let e_tol = entity.clone();
                                 let e_focr = entity.clone();
                                 let e_cache = entity.clone();
                                 let e_hl = entity.clone();
@@ -538,6 +570,101 @@ impl DiffAnyApp {
                                             });
                                         },
                                     ))
+                                    .child(div().h(px(1.)).w_full().bg(t.border))
+                                    .child(option_switch_row(
+                                        "sw-precision-layout",
+                                        lang.pick(
+                                            "PDF 高精度排版/图形微移（紫色标注）",
+                                            "PDF Precision Layout & Graphic Shift",
+                                        ),
+                                        opts.precision_pdf_layout,
+                                        t.foreground,
+                                        move |checked, _, cx| {
+                                            e_prec.update(cx, |app, cx| {
+                                                app.diff_options.precision_pdf_layout = *checked;
+                                                app.recompute_diff();
+                                                cx.notify();
+                                            });
+                                        },
+                                    ))
+                                    .child(option_switch_row(
+                                        "sw-style-diff",
+                                        lang.pick(
+                                            "高精模式下检测字体/字号/颜色变化",
+                                            "Detect Font / Size / Color Changes",
+                                        ),
+                                        opts.detect_style_changes,
+                                        t.foreground,
+                                        move |checked, _, cx| {
+                                            e_style.update(cx, |app, cx| {
+                                                app.diff_options.detect_style_changes = *checked;
+                                                if app.diff_options.precision_pdf_layout {
+                                                    app.recompute_diff();
+                                                }
+                                                cx.notify();
+                                            });
+                                        },
+                                    ))
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(t.foreground)
+                                                    .child(lang.pick("微移检测阈值", "Shift Tolerance")),
+                                            )
+                                            .child(
+                                                h_flex().gap_1().children(
+                                                    [
+                                                        (0.3f32, "0.3pt"),
+                                                        (0.8f32, "0.8pt"),
+                                                        (1.5f32, "1.5pt"),
+                                                        (3.0f32, "3pt"),
+                                                    ]
+                                                    .into_iter()
+                                                    .map(move |(tol, lbl)| {
+                                                        let e = e_tol.clone();
+                                                        let active =
+                                                            (opts.layout_tolerance_pt - tol).abs()
+                                                                < 0.15;
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "tol-pt-{lbl}"
+                                                            )))
+                                                            .px_1p5()
+                                                            .py(px(2.))
+                                                            .rounded(px(4.))
+                                                            .text_xs()
+                                                            .cursor_pointer()
+                                                            .bg(if active {
+                                                                t.primary
+                                                            } else {
+                                                                t.secondary
+                                                            })
+                                                            .text_color(if active {
+                                                                t.primary_foreground
+                                                            } else {
+                                                                t.muted_foreground
+                                                            })
+                                                            .on_click(move |_, _, cx| {
+                                                                e.update(cx, |app, cx| {
+                                                                    app.diff_options
+                                                                        .layout_tolerance_pt = tol;
+                                                                    app.diff_options
+                                                                        .precision_pdf_layout =
+                                                                        true;
+                                                                    app.recompute_diff();
+                                                                    cx.notify();
+                                                                });
+                                                            })
+                                                            .child(lbl)
+                                                    }),
+                                                ),
+                                            ),
+                                    )
                                     .child(div().h(px(1.)).w_full().bg(t.border))
                                     // 页眉/页脚忽略百分比选择
                                     .child(

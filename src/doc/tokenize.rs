@@ -1,9 +1,12 @@
-use super::{DocAnchor, DocToken, NormRect, TokenKind};
+use std::sync::Arc;
+
+use super::{DocAnchor, DocToken, NormRect, TextStyleMeta, TokenKind};
 
 #[derive(Debug, Clone)]
 pub struct MappedChar {
     pub ch: char,
     pub rect: NormRect,
+    pub style: Option<Arc<TextStyleMeta>>,
 }
 
 /// 将带归一化坐标的字符流切分为词元（汉字按单字、英文/数字按完整词、标点独立）。
@@ -30,6 +33,7 @@ pub fn tokenize_mapped_chars(
                     text: normalized.to_string(),
                     kind: TokenKind::Whitespace,
                     anchor: DocAnchor::PageRect { page_index, rect },
+                    style: None,
                 });
             }
             continue;
@@ -43,6 +47,7 @@ pub fn tokenize_mapped_chars(
                     page_index,
                     rect: chars[i].rect,
                 },
+                style: chars[i].style.clone(),
             });
             i += 1;
             continue;
@@ -51,6 +56,7 @@ pub fn tokenize_mapped_chars(
         if is_word_core_char(ch) {
             let mut text = String::new();
             let mut rect = chars[i].rect;
+            let style = chars[i].style.clone();
             text.push(ch);
             i += 1;
 
@@ -73,6 +79,7 @@ pub fn tokenize_mapped_chars(
                 text,
                 kind: TokenKind::Word,
                 anchor: DocAnchor::PageRect { page_index, rect },
+                style,
             });
             continue;
         }
@@ -89,6 +96,7 @@ pub fn tokenize_mapped_chars(
                 page_index,
                 rect: chars[i].rect,
             },
+            style: chars[i].style.clone(),
         });
         i += 1;
     }
@@ -126,6 +134,7 @@ pub fn tokenize_block_text(
                         byte_start,
                         byte_end: end,
                     },
+                    style: None,
                 });
             }
             continue;
@@ -141,6 +150,7 @@ pub fn tokenize_block_text(
                     byte_start,
                     byte_end,
                 },
+                style: None,
             });
             i += 1;
             continue;
@@ -173,6 +183,7 @@ pub fn tokenize_block_text(
                     byte_start,
                     byte_end,
                 },
+                style: None,
             });
             continue;
         }
@@ -191,6 +202,7 @@ pub fn tokenize_block_text(
                 byte_start,
                 byte_end,
             },
+            style: None,
         });
         i += 1;
     }

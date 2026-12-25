@@ -185,6 +185,7 @@ impl DiffAnyApp {
                 }
 
                 if self.show_highlights {
+                    let changes_slice = self.report.as_ref().map(|r| r.changes.as_slice());
                     for (box_idx, hbox) in page_boxes.iter().enumerate() {
                         let is_selected = self.selected_change_id == Some(hbox.change_id);
                         let is_reviewed = self.review.is_reviewed(hbox.change_id);
@@ -194,6 +195,54 @@ impl DiffAnyApp {
                         if is_reviewed && self.dim_reviewed && !is_selected {
                             fill = fill.opacity(0.11);
                             border_col = border_col.opacity(0.35);
+                        }
+
+                        // 高精度排版微移：在当前页面叠加“对侧原位虚线幽灵框”，直观呈现位移方向与幅度
+                        let layout_detail = if hbox.kind == ChangeKind::LayoutShift {
+                            changes_slice
+                                .and_then(|cs| cs.get(hbox.change_id))
+                                .and_then(|c| c.layout_detail.as_ref())
+                        } else {
+                            None
+                        };
+                        if let Some(detail) = layout_detail {
+                            let ghost_opt = match side {
+                                Side::Left => detail.ghost_right_rect,
+                                Side::Right => detail.ghost_left_rect,
+                            };
+                            if let Some(ghost) = ghost_opt {
+                                let moved_enough = (ghost.x - hbox.rect.x).abs() > 0.0005
+                                    || (ghost.y - hbox.rect.y).abs() > 0.0005
+                                    || (ghost.w - hbox.rect.w).abs() > 0.0005
+                                    || (ghost.h - hbox.rect.h).abs() > 0.0005;
+                                if moved_enough {
+                                    let gx = (ghost.x * display_w).max(0.0);
+                                    let gy = (ghost.y * display_h).max(0.0);
+                                    let gw = (ghost.w * display_w).max(6.0);
+                                    let gh = (ghost.h * display_h).max(8.0);
+                                    page_surface = page_surface.child(
+                                        div()
+                                            .absolute()
+                                            .left(px(gx))
+                                            .top(px(gy))
+                                            .w(px(gw))
+                                            .h(px(gh))
+                                            .rounded(px(3.))
+                                            .border_1()
+                                            .border_dashed()
+                                            .border_color(if is_selected {
+                                                palette.layout_border
+                                            } else {
+                                                palette.layout_border.opacity(0.55)
+                                            })
+                                            .bg(if is_selected {
+                                                palette.layout_border.opacity(0.08)
+                                            } else {
+                                                gpui::transparent_black()
+                                            }),
+                                    );
+                                }
+                            }
                         }
 
                         let left_px = (hbox.rect.x * display_w).max(0.0);
@@ -227,6 +276,11 @@ impl DiffAnyApp {
                             } else {
                                 px(height_px + 2.)
                             };
+                            let badge_label = if let Some(detail) = layout_detail {
+                                format!("#{} · {}", change_id + 1, detail.compact_delta_badge())
+                            } else {
+                                format!("#{}", change_id + 1)
+                            };
                             overlay = overlay.child(
                                 div()
                                     .absolute()
@@ -240,7 +294,8 @@ impl DiffAnyApp {
                                     .text_size(px(10.))
                                     .font_semibold()
                                     .line_height(px(12.))
-                                    .child(format!("#{}", change_id + 1)),
+                                    .whitespace_nowrap()
+                                    .child(badge_label),
                             );
                         } else {
                             overlay = overlay.border_1();
@@ -467,26 +522,42 @@ impl DiffAnyApp {
             let p_diff = self.pixel_diffs.get(&page_idx);
 
             let header_text = if let Some(pd) = p_diff {
+                let align_desc_zh = if pd.auto_aligned {
+                    format!("自动配准 ({:+}, {:+}) px", pd.alignment_shift.0, pd.alignment_shift.1)
+                } else {
+                    "锁定绝对坐标".to_string()
+                };
+                let align_desc_en = if pd.auto_aligned {
+                    format!("auto-shift ({:+}, {:+}) px", pd.alignment_shift.0, pd.alignment_shift.1)
+                } else {
+                    "locked coordinates".to_string()
+                };
+                let mode_tag_zh = if pd.strict_precision { "高精" } else { "标准" };
+                let mode_tag_en = if pd.strict_precision { "Strict" } else { "Std" };
                 lang.pick_owned(
                     format!(
-                        "第 {} 页 · 像素变化 {:.2}% ({}/{}) · 检出 {} 处视觉变更区 · 自动配准 ({:+}, {:+}) px",
+                        "第 {} 页 [{} {}×{}] · 像素变化 {:.3}% ({}/{}) · {} 处视觉变更区 · {}",
                         page_idx + 1,
+                        mode_tag_zh,
+                        pd.analyzed_size.0,
+                        pd.analyzed_size.1,
                         pd.changed_percent,
                         pd.changed_pixels,
                         pd.total_pixels,
                         pd.regions.len(),
-                        pd.alignment_shift.0,
-                        pd.alignment_shift.1
+                        align_desc_zh
                     ),
                     format!(
-                        "Page {} · {:.2}% ({}/{}) changed · {} visual regions · auto-shift ({:+}, {:+}) px",
+                        "Page {} [{} {}×{}] · {:.3}% ({}/{}) changed · {} regions · {}",
                         page_idx + 1,
+                        mode_tag_en,
+                        pd.analyzed_size.0,
+                        pd.analyzed_size.1,
                         pd.changed_percent,
                         pd.changed_pixels,
                         pd.total_pixels,
                         pd.regions.len(),
-                        pd.alignment_shift.0,
-                        pd.alignment_shift.1
+                        align_desc_en
                     ),
                 )
             } else {
@@ -671,7 +742,72 @@ impl DiffAnyApp {
                                 lang.pick("滑动卷帘对比", "Curtain Split"),
                                 PixelViewMode::Curtain,
                                 cx,
-                            )),
+                            ))
+                            .child(div().w(px(1.)).h(px(18.)).bg(border).mx_1())
+                            .child({
+                                let strict = self.pixel_diff_options.strict_precision;
+                                div()
+                                    .id("px-strict-toggle")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(6.))
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .bg(if strict {
+                                        palette.layout_border
+                                    } else {
+                                        bg
+                                    })
+                                    .border_1()
+                                    .border_color(if strict {
+                                        palette.layout_border
+                                    } else {
+                                        border
+                                    })
+                                    .text_color(if strict { gpui::white() } else { fg })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let next = !this.pixel_diff_options.strict_precision;
+                                        this.pixel_diff_options = if next {
+                                            crate::diff::visual::PixelDiffOptions::strict_pdf()
+                                        } else {
+                                            crate::diff::visual::PixelDiffOptions::standard()
+                                        };
+                                        this.pixel_diffs.clear();
+                                        this.ensure_pixel_diffs_computed(window, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(lang.pick("高精 216 DPI", "Strict 216 DPI"))
+                            })
+                            .child({
+                                let auto_align = self.pixel_diff_options.auto_align;
+                                div()
+                                    .id("px-align-toggle")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(6.))
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .bg(if !auto_align {
+                                        primary.opacity(0.16)
+                                    } else {
+                                        bg
+                                    })
+                                    .border_1()
+                                    .border_color(if !auto_align { primary } else { border })
+                                    .text_color(if !auto_align { primary } else { fg })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.pixel_diff_options.auto_align =
+                                            !this.pixel_diff_options.auto_align;
+                                        this.pixel_diffs.clear();
+                                        this.ensure_pixel_diffs_computed(window, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(if auto_align {
+                                        lang.pick("自动配准: 开", "Auto-Align: On")
+                                    } else {
+                                        lang.pick("锁定绝对坐标", "Locked Coords")
+                                    })
+                            }),
                     )
                     .child(
                         h_flex()

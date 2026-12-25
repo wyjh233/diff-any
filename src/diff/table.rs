@@ -474,6 +474,7 @@ fn compare_paired_row(
                 ChangeKind::Insert => stats.inserted += 1,
                 ChangeKind::Delete => stats.deleted += 1,
                 ChangeKind::Moved => stats.moved += 1,
+                ChangeKind::LayoutShift => stats.layout_shifted += 1,
             }
             stats.total += 1;
 
@@ -512,6 +513,7 @@ fn compare_paired_row(
                 }),
                 risks,
                 moved_similarity: None,
+                layout_detail: None,
             });
 
             cells.push(AlignedCell {
@@ -573,6 +575,7 @@ fn push_deleted_row(
         }),
         risks,
         moved_similarity: None,
+        layout_detail: None,
     });
     let cells = (0..col_count)
         .map(|c| AlignedCell {
@@ -631,6 +634,7 @@ fn push_inserted_row(
         }),
         risks,
         moved_similarity: None,
+        layout_detail: None,
     });
     let cells = (0..col_count)
         .map(|c| AlignedCell {

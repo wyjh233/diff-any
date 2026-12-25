@@ -3,9 +3,45 @@ use std::sync::Arc;
 
 use gpui_kit::RenderImage;
 use image::{Frame, Rgba, RgbaImage, imageops::FilterType};
+use serde::{Deserialize, Serialize};
 use smallvec::smallvec;
 
 use crate::doc::NormRect;
+
+/// 像素级视觉比对选项（支持常规扫描件模式与 PDF 高精度微移严格模式）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PixelDiffOptions {
+    /// 高精严格模式：放开分辨率上限至 2600px、启用 4×4 细粒度区域检出（捕捉 1~2px 微移边）
+    pub strict_precision: bool,
+    /// 自动平移配准（扫描件进纸偏移推荐开启；检测电子 PDF 微移时建议关闭以锁定绝对页面坐标）
+    pub auto_align: bool,
+    /// 单通道色彩差异阈值（标准 28；高精严格 10；极严 4）
+    pub color_threshold: i32,
+}
+
+impl PixelDiffOptions {
+    pub fn standard() -> Self {
+        Self {
+            strict_precision: false,
+            auto_align: true,
+            color_threshold: 28,
+        }
+    }
+
+    pub fn strict_pdf() -> Self {
+        Self {
+            strict_precision: true,
+            auto_align: false,
+            color_threshold: 10,
+        }
+    }
+}
+
+impl Default for PixelDiffOptions {
+    fn default() -> Self {
+        Self::standard()
+    }
+}
 
 /// 视觉像素比对显示模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +66,9 @@ pub struct PixelDiffRegion {
 #[derive(Clone)]
 pub struct PagePixelDiff {
     pub page_index: usize,
+    pub analyzed_size: (u32, u32),
+    pub strict_precision: bool,
+    pub auto_aligned: bool,
     pub changed_pixels: usize,
     pub total_pixels: usize,
     pub changed_percent: f32,
@@ -44,29 +83,59 @@ pub struct PagePixelDiff {
     pub right_aligned: Arc<RenderImage>,
 }
 
-/// 对左右两页 RGBA 图像执行自动微平移配准 + 像素差分分析，生成红蓝叠图、差异热区图与连通差异区域框。
+/// 对左右两页 RGBA 图像执行标准像素差分分析（默认兼容扫描件自动配准）。
+#[cfg(test)]
 pub fn compute_page_pixel_diff(
     page_index: usize,
     left_src: &RgbaImage,
     right_src: &RgbaImage,
 ) -> PagePixelDiff {
-    // 归一化到统一且轻快的分析分辨率（最长边约 1100px，兼顾清晰度与实时响应）
-    let target_w = left_src.width().max(right_src.width()).clamp(320, 1100);
-    let target_h = left_src.height().max(right_src.height()).clamp(320, 1450);
+    compute_page_pixel_diff_with_options(
+        page_index,
+        left_src,
+        right_src,
+        PixelDiffOptions::standard(),
+    )
+}
+
+/// 按指定精度与配准选项执行像素差分分析，支持电子 PDF 绝对坐标微移严格检核与高分辨率红青叠图。
+pub fn compute_page_pixel_diff_with_options(
+    page_index: usize,
+    left_src: &RgbaImage,
+    right_src: &RgbaImage,
+    opts: PixelDiffOptions,
+) -> PagePixelDiff {
+    let (max_w, max_h) = if opts.strict_precision {
+        (2400u32, 3200u32)
+    } else {
+        (1100u32, 1450u32)
+    };
+    let target_w = left_src.width().max(right_src.width()).clamp(320, max_w);
+    let target_h = left_src.height().max(right_src.height()).clamp(320, max_h);
+
+    let filter = if opts.strict_precision {
+        FilterType::CatmullRom
+    } else {
+        FilterType::Triangle
+    };
 
     let left = if left_src.width() != target_w || left_src.height() != target_h {
-        image::imageops::resize(left_src, target_w, target_h, FilterType::Triangle)
+        image::imageops::resize(left_src, target_w, target_h, filter)
     } else {
         left_src.clone()
     };
     let right_raw = if right_src.width() != target_w || right_src.height() != target_h {
-        image::imageops::resize(right_src, target_w, target_h, FilterType::Triangle)
+        image::imageops::resize(right_src, target_w, target_h, filter)
     } else {
         right_src.clone()
     };
 
-    // 基于水平/垂直灰度投影互相关估算扫描件轻微平移偏移（±24px 内自动配准）
-    let (dx, dy) = estimate_translation_shift(&left, &right_raw, 24);
+    // 根据模式决定是否执行全局自动平移配准（抓微移时关闭配准，锁定绝对坐标）
+    let (dx, dy) = if opts.auto_align {
+        estimate_translation_shift(&left, &right_raw, 24)
+    } else {
+        (0, 0)
+    };
     let right = if dx != 0 || dy != 0 {
         shift_image(&right_raw, dx, dy)
     } else {
@@ -77,61 +146,72 @@ pub fn compute_page_pixel_diff(
     let h = target_h as usize;
     let total_pixels = w * h;
 
-    let mut overlay_bgra = RgbaImage::new(target_w, target_h);
-    let mut heatmap_bgra = RgbaImage::new(target_w, target_h);
+    let mut overlay_raw = vec![0u8; total_pixels * 4];
+    let mut heatmap_raw = vec![0u8; total_pixels * 4];
     let mut diff_mask = vec![false; total_pixels];
     let mut changed_pixels = 0usize;
 
-    const DIFF_THRESHOLD: i32 = 28;
+    let diff_threshold = opts.color_threshold.clamp(2, 80);
+    let left_raw = left.as_raw();
+    let right_raw_slice = right.as_raw();
 
-    for y in 0..target_h {
-        for x in 0..target_w {
-            let lp = left.get_pixel(x, y);
-            let rp = right.get_pixel(x, y);
+    for idx in 0..total_pixels {
+        let base = idx * 4;
+        let lr = left_raw[base];
+        let lg = left_raw[base + 1];
+        let lb = left_raw[base + 2];
+        let rr = right_raw_slice[base];
+        let rg = right_raw_slice[base + 1];
+        let rb = right_raw_slice[base + 2];
 
-            let dr = (lp[0] as i32 - rp[0] as i32).abs();
-            let dg = (lp[1] as i32 - rp[1] as i32).abs();
-            let db = (lp[2] as i32 - rp[2] as i32).abs();
-            let max_d = dr.max(dg).max(db);
+        let max_d = (lr as i32 - rr as i32)
+            .abs()
+            .max((lg as i32 - rg as i32).abs())
+            .max((lb as i32 - rb as i32).abs());
 
-            let l_gray = ((lp[0] as u32 * 299 + lp[1] as u32 * 587 + lp[2] as u32 * 114) / 1000) as u8;
-            let r_gray = ((rp[0] as u32 * 299 + rp[1] as u32 * 587 + rp[2] as u32 * 114) / 1000) as u8;
+        let l_gray = ((lr as u32 * 299 + lg as u32 * 587 + lb as u32 * 114) / 1000) as u8;
+        let r_gray = ((rr as u32 * 299 + rg as u32 * 587 + rb as u32 * 114) / 1000) as u8;
 
-            // 1. 红青叠图（BGRA 通道顺序！[B, G, R, A]）：
-            //    相同像素呈现柔和灰度；左侧独有墨迹显洋红/鲜红，右侧独有墨迹显青蓝色。
-            let (ov_r, ov_g, ov_b) = if max_d <= DIFF_THRESHOLD {
-                let g = ((l_gray as u16 + r_gray as u16) / 2) as u8;
-                let soft = (g as u16 * 3 / 4 + 63).min(255) as u8;
-                (soft, soft, soft)
-            } else {
-                changed_pixels += 1;
-                diff_mask[y as usize * w + x as usize] = true;
-                // 左深右浅（被删除内容）-> 鲜红；右深左浅（新增内容/公章）-> 亮蓝青
-                let r = if r_gray < l_gray { (r_gray as u16 * 6 / 10) as u8 } else { 242 };
-                let g = (l_gray.min(r_gray) as u16 * 7 / 10) as u8;
-                let b = if l_gray < r_gray { (l_gray as u16 * 6 / 10) as u8 } else { 245 };
-                (r, g, b)
-            };
-            overlay_bgra.put_pixel(x, y, Rgba([ov_b, ov_g, ov_r, 255]));
+        // 1. 红青叠图（BGRA 通道顺序！[B, G, R, A]）：
+        //    相同像素呈现柔和灰度；左侧独有墨迹显洋红/鲜红，右侧独有墨迹显青蓝色。
+        let (ov_r, ov_g, ov_b, hm_r, hm_g, hm_b) = if max_d <= diff_threshold {
+            let g = ((l_gray as u16 + r_gray as u16) >> 1) as u8;
+            let soft = (g as u16 * 3 / 4 + 63).min(255) as u8;
+            let faded_r = (rr as u16 * 45 / 100 + 140).min(255) as u8;
+            let faded_g = (rg as u16 * 45 / 100 + 140).min(255) as u8;
+            let faded_b = (rb as u16 * 45 / 100 + 140).min(255) as u8;
+            (soft, soft, soft, faded_r, faded_g, faded_b)
+        } else {
+            changed_pixels += 1;
+            diff_mask[idx] = true;
+            let ov_r = if r_gray < l_gray { (r_gray as u16 * 6 / 10) as u8 } else { 242 };
+            let ov_g = (l_gray.min(r_gray) as u16 * 7 / 10) as u8;
+            let ov_b = if l_gray < r_gray { (l_gray as u16 * 6 / 10) as u8 } else { 245 };
 
-            // 2. 差异热区图（BGRA 通道顺序）：原图淡化，变化像素高亮为炽红/橙红
-            let (hm_r, hm_g, hm_b) = if max_d <= DIFF_THRESHOLD {
-                let faded_r = (rp[0] as u16 * 45 / 100 + 140).min(255) as u8;
-                let faded_g = (rp[1] as u16 * 45 / 100 + 140).min(255) as u8;
-                let faded_b = (rp[2] as u16 * 45 / 100 + 140).min(255) as u8;
-                (faded_r, faded_g, faded_b)
-            } else {
-                let intensity = ((max_d - DIFF_THRESHOLD) as f32 / 140.0).clamp(0.35, 1.0);
-                let r = 235u8;
-                let g = ((1.0 - intensity) * 120.0) as u8;
-                let b = ((1.0 - intensity) * 55.0) as u8;
-                (r, g, b)
-            };
-            heatmap_bgra.put_pixel(x, y, Rgba([hm_b, hm_g, hm_r, 255]));
-        }
+            let intensity = ((max_d - diff_threshold) as f32 / 140.0).clamp(0.45, 1.0);
+            let hm_r = 235u8;
+            let hm_g = ((1.0 - intensity) * 115.0) as u8;
+            let hm_b = ((1.0 - intensity) * 50.0) as u8;
+            (ov_r, ov_g, ov_b, hm_r, hm_g, hm_b)
+        };
+
+        overlay_raw[base] = ov_b;
+        overlay_raw[base + 1] = ov_g;
+        overlay_raw[base + 2] = ov_r;
+        overlay_raw[base + 3] = 255;
+
+        heatmap_raw[base] = hm_b;
+        heatmap_raw[base + 1] = hm_g;
+        heatmap_raw[base + 2] = hm_r;
+        heatmap_raw[base + 3] = 255;
     }
 
-    let regions = cluster_pixel_diff_regions(&diff_mask, w, h);
+    let overlay_bgra = RgbaImage::from_raw(target_w, target_h, overlay_raw)
+        .expect("overlay buffer length matches image dimensions");
+    let heatmap_bgra = RgbaImage::from_raw(target_w, target_h, heatmap_raw)
+        .expect("heatmap buffer length matches image dimensions");
+
+    let regions = cluster_pixel_diff_regions(&diff_mask, w, h, opts.strict_precision);
     let changed_percent = if total_pixels > 0 {
         (changed_pixels as f32 / total_pixels as f32) * 100.0
     } else {
@@ -140,6 +220,9 @@ pub fn compute_page_pixel_diff(
 
     PagePixelDiff {
         page_index,
+        analyzed_size: (target_w, target_h),
+        strict_precision: opts.strict_precision,
+        auto_aligned: opts.auto_align,
         changed_pixels,
         total_pixels,
         changed_percent,
@@ -241,20 +324,27 @@ fn shift_image(src: &RgbaImage, dx: i32, dy: i32) -> RgbaImage {
     out
 }
 
-/// 在降采样网格（8x8 块）上执行连通域聚类，提取视觉变化区域框（自动过滤零散噪点）。
-fn cluster_pixel_diff_regions(mask: &[bool], w: usize, h: usize) -> Vec<PixelDiffRegion> {
-    const CELL: usize = 8;
-    let gw = w.div_ceil(CELL);
-    let gh = h.div_ceil(CELL);
+/// 在降采样网格上执行连通域聚类，提取视觉变化区域框（标准模式 8×8 抗噪；高精模式 4×4 捕捉 1~2px 微移边）。
+fn cluster_pixel_diff_regions(
+    mask: &[bool],
+    w: usize,
+    h: usize,
+    strict_precision: bool,
+) -> Vec<PixelDiffRegion> {
+    let cell: usize = if strict_precision { 4 } else { 8 };
+    let min_hits: usize = if strict_precision { 1 } else { 4 };
+    let min_cells: usize = if strict_precision { 1 } else { 2 };
+    let gw = w.div_ceil(cell);
+    let gh = h.div_ceil(cell);
     let mut grid = vec![false; gw * gh];
 
     for gy in 0..gh {
         for gx in 0..gw {
             let mut hits = 0usize;
-            let y0 = gy * CELL;
-            let y1 = (y0 + CELL).min(h);
-            let x0 = gx * CELL;
-            let x1 = (x0 + CELL).min(w);
+            let y0 = gy * cell;
+            let y1 = (y0 + cell).min(h);
+            let x0 = gx * cell;
+            let x1 = (x0 + cell).min(w);
             for y in y0..y1 {
                 for x in x0..x1 {
                     if mask[y * w + x] {
@@ -262,7 +352,7 @@ fn cluster_pixel_diff_regions(mask: &[bool], w: usize, h: usize) -> Vec<PixelDif
                     }
                 }
             }
-            if hits >= 4 {
+            if hits >= min_hits {
                 grid[gy * gw + gx] = true;
             }
         }
@@ -294,7 +384,6 @@ fn cluster_pixel_diff_regions(mask: &[bool], w: usize, h: usize) -> Vec<PixelDif
                 min_y = min_y.min(cy);
                 max_y = max_y.max(cy);
 
-                // 2 格邻域合并，避免同一公章或同一行文字碎裂成几十个小方框
                 let y_lo = cy.saturating_sub(2);
                 let y_hi = (cy + 2).min(gh - 1);
                 let x_lo = cx.saturating_sub(2);
@@ -310,15 +399,15 @@ fn cluster_pixel_diff_regions(mask: &[bool], w: usize, h: usize) -> Vec<PixelDif
                 }
             }
 
-            if cells < 2 {
+            if cells < min_cells {
                 continue;
             }
-            let x0 = (min_x * CELL) as f32 / w as f32;
-            let y0 = (min_y * CELL) as f32 / h as f32;
-            let x1 = ((max_x + 1) * CELL).min(w) as f32 / w as f32;
-            let y1 = ((max_y + 1) * CELL).min(h) as f32 / h as f32;
+            let x0 = (min_x * cell) as f32 / w as f32;
+            let y0 = (min_y * cell) as f32 / h as f32;
+            let x1 = ((max_x + 1) * cell).min(w) as f32 / w as f32;
+            let y1 = ((max_y + 1) * cell).min(h) as f32 / h as f32;
             raw_rects.push(NormRect::new(x0, y0, x1 - x0, y1 - y0));
-            if raw_rects.len() >= 120 {
+            if raw_rects.len() >= 160 {
                 break;
             }
         }

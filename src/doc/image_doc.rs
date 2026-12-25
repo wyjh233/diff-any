@@ -169,6 +169,7 @@ fn process_single_image(
                     .map(|c| MappedChar {
                         ch: c.ch,
                         rect: c.rect,
+                        style: None,
                     })
                     .collect();
                 tokenize_mapped_chars(page_idx, &mapped, &mut tokens);
@@ -184,6 +185,7 @@ fn process_single_image(
                             line.rect.h,
                         ),
                     },
+                    style: None,
                 });
                 page_lines.push(TextLine {
                     location_index: page_idx,
@@ -201,6 +203,7 @@ fn process_single_image(
         width_pt: logical_w,
         height_pt: logical_h,
         ocr_applied,
+        objects: Vec::new(),
     };
     (vpage, rpage, tokens, page_lines, ocr_applied, warning)
 }

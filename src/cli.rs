@@ -109,6 +109,17 @@ fn run_headless_cli(args: &[String]) -> Result<i32> {
             "--ignore-trad-simp" => diff_options.ignore_traditional_simplified = true,
             "--no-move-detect" => diff_options.detect_moved_blocks = false,
             "--table-formulas" => diff_options.table_compare_formulas = true,
+            "--precision-layout" => diff_options.precision_pdf_layout = true,
+            "--no-style-diff" => diff_options.detect_style_changes = false,
+            "--layout-tolerance" => {
+                i += 1;
+                let pt: f32 = args
+                    .get(i)
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| anyhow::anyhow!("--layout-tolerance 需要 pt 浮点阈值（例如 0.5 或 1.0）"))?;
+                diff_options.layout_tolerance_pt = pt.clamp(0.1, 20.0);
+                diff_options.precision_pdf_layout = true;
+            }
             "--format" | "-f" => {
                 i += 1;
                 let v = args.get(i).map(String::as_str).unwrap_or("md");
@@ -299,6 +310,9 @@ OPTIONS:
   --ignore-case               Case-insensitive diff
   --ignore-punct              Ignore punctuation differences
   --no-move-detect            Disable moved-block detection
+  --precision-layout          Enable PDF precision layout/graphic micro-shift & style detection
+  --layout-tolerance <PT>     Position/size shift threshold in pt (default: 0.8 pt ≈ 0.28 mm)
+  --no-style-diff             In precision mode, check coordinates only (skip font/size/color)
   --table-formulas            Compare Excel formulas instead of calculated values
   --key-col <N>               Match spreadsheet rows by 1-based key column (e.g. 1 = Column A)
   --left-pages <A-B>          Compare only pages A..=B of left visual document
