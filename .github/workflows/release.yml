@@ -27,7 +27,7 @@ jobs:
             bin: diff-any.exe
             ext: zip
             features: ""
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             artifact: DiffAny-macOS-arm64
             bin: diff-any

@@ -19,7 +19,7 @@ jobs:
             features: "--features x11"
           - os: windows-latest
             features: ""
-          - os: macos-14
+          - os: macos-latest
             features: ""
     runs-on: ${{ matrix.os }}
     steps:
