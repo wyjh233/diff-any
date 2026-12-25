@@ -2,9 +2,19 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/release.yml"
     tags:
       - "v*"
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
 
 permissions:
   contents: write
@@ -56,11 +66,15 @@ jobs:
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "release-${{ matrix.target }}"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }} ${{ matrix.features }}
 
       - name: Download PP-OCRv6 Small ONNX weights
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
           mkdir -p staging/${{ matrix.artifact }}/models
@@ -72,7 +86,7 @@ jobs:
             https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/main/inference.yml
 
       - name: Bundle Windows DirectML runtime & App-Local CRT
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
         shell: pwsh
         run: |
           $dest = "staging/${{ matrix.artifact }}"
@@ -93,7 +107,7 @@ jobs:
           Compress-Archive -Path "$dest" -DestinationPath "${{ matrix.artifact }}.zip" -Force
 
       - name: Bundle macOS CoreML runtime
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
         shell: bash
         run: |
           DEST="staging/${{ matrix.artifact }}"
@@ -104,7 +118,7 @@ jobs:
           tar -czf "${{ matrix.artifact }}.tar.gz" -C staging "${{ matrix.artifact }}"
 
       - name: Bundle Linux runtime
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
         shell: bash
         run: |
           DEST="staging/${{ matrix.artifact }}"
@@ -115,6 +129,7 @@ jobs:
           tar -czf "${{ matrix.artifact }}.tar.gz" -C staging "${{ matrix.artifact }}"
 
       - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         with:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.artifact }}.${{ matrix.ext }}

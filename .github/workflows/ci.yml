@@ -40,6 +40,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "ci-${{ matrix.os }}"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check compilation
         run: cargo check --all-targets ${{ matrix.features }}
