@@ -276,7 +276,7 @@ pub fn parse_page_range(spec: &str) -> Option<(usize, usize)> {
 
 fn print_help() {
     println!(
-        r#"DiffAny {} — Cross-format Document, Spreadsheet & Offline PP-OCRv6 Proofreading Tool
+        r#"DiffAny {} — Diff anything. Native, offline, instant.
 
 USAGE:
   diff-any [LEFT] [RIGHT]                       Launch native GPUI desktop app (compatible with git difftool)

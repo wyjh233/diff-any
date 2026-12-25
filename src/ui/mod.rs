@@ -1852,6 +1852,7 @@ impl DiffAnyApp {
     pub fn toggle_language(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.lang = self.lang.toggle();
         let lang = self.lang;
+        window.set_window_title(lang.app_window_title());
         self.search_input.update(cx, |inp, cx| {
             inp.set_placeholder(
                 lang.pick(
@@ -2028,10 +2029,7 @@ impl DiffAnyApp {
                             .text_2xl()
                             .font_semibold()
                             .text_color(fg)
-                            .child(lang.pick(
-                                "DiffAny · 全格式文档、像素画面与离线 OCR 精准校对",
-                                "DiffAny · Universal Document, Pixel & Offline OCR Diff",
-                            )),
+                            .child(lang.app_window_title()),
                     )
                     .child(
                         div()

@@ -38,13 +38,15 @@ fn main() {
             gpui_kit::init(cx);
             ui::bind_keys(cx);
 
+            let initial_title = crate::i18n::Lang::detect_system().app_window_title();
             let bounds = Bounds::centered(None, size(px(1520.), px(940.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("DiffAny — Universal Document, Pixel & Offline OCR Diff".into()),
+                    title: Some(initial_title.into()),
                     ..Default::default()
                 }),
+                app_id: Some("DiffAny".into()),
                 window_min_size: Some(size(px(1020.), px(660.))),
                 ..Default::default()
             };

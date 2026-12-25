@@ -52,4 +52,11 @@ impl Lang {
             Self::En => en,
         }
     }
+
+    pub fn app_window_title(self) -> &'static str {
+        match self {
+            Self::Zh => "DiffAny — 任意文档与扫描件的精准差异校对",
+            Self::En => "DiffAny — Diff anything. Native, offline, instant.",
+        }
+    }
 }

@@ -2,7 +2,9 @@
 
 # DiffAny
 
-**基于 Rust + GPUI 打造的现代化全格式文档、视觉画面与离线 OCR 差异校对软件**
+**DiffAny — 任意文档与扫描件的精准差异校对**
+
+*Diff anything. Native, offline, instant.*
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3%2B-blue.svg)](./LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg)](https://www.rust-lang.org/)
